@@ -24,8 +24,10 @@ import httpx
 
 from telescope_cli import backends
 from telescope_cli.main import main
+from telescope_core import storage as storage_module
 from telescope_core.api import create_app
 from telescope_core.media import ascii_slug, media_extension, media_file_name
+from telescope_core.models import SearchIn
 from telescope_core.storage import Storage
 
 
@@ -338,6 +340,54 @@ class LocalBackendTests(unittest.TestCase):
         self.assertEqual(len(backend.channels()), 1)
 
 
+class SearchPathTests(unittest.TestCase):
+    """Sparse matches are resolved to ids once; the result must equal the full-scan path."""
+
+    def test_sparse_and_dense_paths_return_the_same_page_and_totals(self) -> None:
+        advert = "限时优惠黄油合集 https://example.com/buy 联系客服领取"
+        rows = [{"telegram_id": 100 + index, "sent_at": f"2026-09-01T00:00:{index:02d}+00:00", "text": advert} for index in range(4)]
+        rows += [{"telegram_id": 200 + index, "sent_at": f"2026-09-02T00:00:{index:02d}+00:00", "text": f"黄油 note {index} #art"} for index in range(6)]
+        queries = [
+            {"query": "黄油"}, {"query": "优惠黄油"}, {"query": '"黄油" OR "caption"'}, {"query": "#art"}, {"query": "没有这个词"},
+            {"query": "黄油", "include_hidden_ads": True}, {"query": "黄油", "sort_order": "asc", "offset": 2, "limit": 3},
+            {"query": "", "media_types": ["audio"]}, {"query": ""},
+        ]
+        with TemporaryDirectory(prefix="telescope-search-", dir=TEST_TMP_ROOT) as temp:
+            seed_archive(Path(temp) / "data")
+            Storage(Path(temp) / "data").upsert_messages(DIALOGS[0], rows)
+            results = []
+            for limit in (0, storage_module.SPARSE_MATCH_LIMIT):
+                with patch.object(storage_module, "SPARSE_MATCH_LIMIT", limit):
+                    store = storage_module.ReadOnlyStorage(Path(temp) / "data")
+                    results.append([store.search(SearchIn(**query), ad_keywords=["note 3"]) for query in queries])
+        for query, dense, sparse in zip(queries, *results):
+            with self.subTest(query=query):
+                self.assertEqual(dense, sparse)
+        # A word inside a longer run is found literally and only one advert copy is kept.
+        self.assertEqual((results[1][1]["total"], results[1][1]["hidden_ad_count"]), (1, 3))
+
+
+    def test_cjk_words_inside_longer_runs_are_found_beside_index_hits(self) -> None:
+        texts = {
+            300: "舔耳 standalone word", 301: "近距离舔耳音声作品", 302: "ASMR剧场舔耳合集", 303: "unrelated",
+            304: "新しいささやき音声", 305: "FlipWitch release",
+        }
+        rows = [{"telegram_id": key, "sent_at": f"2026-09-03T00:00:{key - 300:02d}+00:00", "text": text} for key, text in texts.items()]
+        expected = {
+            "舔耳": {300, 301, 302}, "音声 舔耳": {301}, "asmr 舔耳": {302}, "ささやき": {10, 304},
+            "standalone": {300}, "flipw": {305},
+        }
+        with TemporaryDirectory(prefix="telescope-search-", dir=TEST_TMP_ROOT) as temp:
+            seed_archive(Path(temp) / "data")
+            Storage(Path(temp) / "data").upsert_messages(DIALOGS[0], rows)
+            store = storage_module.ReadOnlyStorage(Path(temp) / "data")
+            for query, ids in expected.items():
+                with self.subTest(query=query):
+                    result = store.search(SearchIn(query=query))
+                    self.assertEqual({item["telegram_id"] for item in result["items"]}, ids)
+                    self.assertEqual(result["total"], len(ids))
+
+
 class BackendSelectionTests(unittest.TestCase):
     def test_auto_uses_local_archive_when_no_service_answers(self) -> None:
         with patch.object(backends, "PROBE_PORTS", []):
@@ -398,6 +448,16 @@ class RuntimeLogIsolationTests(unittest.TestCase):
         self.assertIsNone(app_module._app)
         self.assertNotIn("app", vars(telescope_core))
         self.assertEqual(self._real_log_handlers(), [])
+
+    def test_archive_access_does_not_load_the_web_framework(self) -> None:
+        import subprocess
+        import sys
+
+        script = "import sys, telescope_core.storage, telescope_cli.backends; print('fastapi' in sys.modules)"
+        completed = subprocess.run(
+            [sys.executable, "-c", script], cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual((completed.returncode, completed.stdout.strip()), (0, "False"), completed.stderr)
 
     def test_server_entry_points_still_build_the_app_lazily(self) -> None:
         import subprocess
@@ -509,6 +569,15 @@ class LiveServiceCliTests(unittest.TestCase):
     def cli(self, *argv: str) -> tuple[int, Any, str]:
         code, out, err = run_cli(*argv[:1], "--url", self.url, "--quiet", *argv[1:])
         return code, (json.loads(out) if out.strip() else None), err
+
+    def test_service_discovery_only_probes_ports_that_are_in_use(self) -> None:
+        with socket.socket() as candidate:
+            candidate.bind(("127.0.0.1", 0))
+            free_port = candidate.getsockname()[1]
+        with patch.object(backends, "PROBE_PORTS", [free_port, self.port]):
+            with patch.object(backends, "_probe", wraps=backends._probe) as probe:
+                self.assertEqual(backends.find_service(), self.url)
+        self.assertEqual([call.args[0] for call in probe.call_args_list], [self.url])
 
     def test_status_channels_search_messages_tags_over_http(self) -> None:
         code, status, err = self.cli("status")

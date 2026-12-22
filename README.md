@@ -95,7 +95,7 @@ AI 设置保留 `local`、`cloud` 和 `hybrid` 模式。模型列表需要用户
 | `channels` | `ts channels -f table` | 已同步来源：条数、是否完整历史、最大消息 ID |
 | `sync` | `ts sync @channel --all --wait` | 同步消息（不下载媒体）；`--limit N`（默认 2000）、`--incremental`（不带来源时更新全部完整历史来源） |
 | `sync-status` | `ts sync-status <job_id>` | 单个任务进度；不带 ID 列出最近任务 |
-| `search` | `ts search "舔耳" -c @channel -m audio --from 2026-01-01 -n 100 --fields telegram_id,text,permalink` | 与界面相同的全文 + 筛选搜索，相册折叠成一条；`--tag`、`--sort`、`--offset`、`--include-hidden-ads` |
+| `search` | `ts search "舔耳" -c @channel -m audio --from 2026-01-01 -n 100 --fields telegram_id,text,permalink` | 与界面相同的全文 + 筛选搜索，相册折叠成一条；中文、日文、韩文按包含匹配（不分词，英文字母不分大小写），空格表示同时包含；`--tag`、`--sort`、`--offset`、`--include-hidden-ads` |
 | `messages` | `ts messages @channel -m audio,video --since-id 1200 -f jsonl` | 按 Telegram 消息 ID 顺序导出一个来源的全部消息（相册不折叠），字段含 `telegram_id`、`sent_at`、`media_type`、`tags`、`text`、`permalink` |
 | `tags` | `ts tags --filter 音声 --min-count 10` | 标签字典与计数 |
 | `download` | `ts download @channel 1234 1240 --out D:\media --connections 8 --parallel-files 2` | 下载指定消息的媒体（音频、视频、文件、图片），默认连同整个相册；`--no-album`、`--media audio,video` |

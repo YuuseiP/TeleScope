@@ -30,6 +30,8 @@ def advertisement_fingerprint(text: str) -> str:
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest() if normalized else ""
 URL_RE = re.compile(r"https?://|t\.me/", re.IGNORECASE)
 TOKEN_RE = re.compile(r"[A-Za-z0-9_]+|[\u4e00-\u9fff]+")
+# Scripts written without spaces: the FTS tokenizer keeps a whole run as one token.
+CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff\uff66-\uff9d]")
 
 
 def utc_iso(value: datetime | None = None) -> str:
@@ -253,6 +255,11 @@ AD_LATEST_SET_SQL = "(m.ad_fingerprint='' OR m.id IN (SELECT id FROM ad_latest))
 SEARCH_COUNT_CACHE_SIZE = 64
 # Upper bound of rows an ordered index walk may visit before a filtered sort is cheaper.
 ORDERED_SCAN_ROW_BUDGET = 40000
+# Filters matching at most this many messages are resolved to ids once, then reused.
+SPARSE_MATCH_LIMIT = 5000
+# Memory-mapped reads skip one system call per page, which dominates full scans.
+READ_MMAP_BYTES = 2 * 1024 ** 3
+_MISSING: Any = object()
 
 
 
@@ -268,6 +275,7 @@ class Storage:
         # Bumped after every committed write so cached search counts never go stale.
         self._write_generation = 0
         self._count_cache: dict[tuple[Any, ...], tuple[int, int]] = {}
+        self._match_cache: dict[tuple[Any, ...], str | None] = {}
 
     def _connect(self) -> sqlite3.Connection:
         db = sqlite3.connect(self.db_path, timeout=10, check_same_thread=False)
@@ -340,6 +348,7 @@ class Storage:
         db = self._connect()
         try:
             db.execute("PRAGMA query_only = ON")
+            db.execute(f"PRAGMA mmap_size = {READ_MMAP_BYTES}")
             db.execute("BEGIN")
             yield db
         finally:
@@ -802,6 +811,20 @@ class Storage:
 
         return list(dict.fromkeys(term for term in re.split(r"\s+", (text or "").strip()) if term))
 
+    @classmethod
+    def _literal_expression(cls, text: str) -> tuple[str, list[Any]]:
+        """Require every whitespace-separated term somewhere in the message, ignoring ASCII case."""
+
+        conditions: list[str] = []
+        params: list[Any] = []
+        for term in cls._literal_search_terms(text):
+            # Folding every row is only worth its cost when the term has letters to fold.
+            fold = "lower({})" if re.search(r"[A-Za-z]", term) else "{}"
+            fields = (fold.format("m.text"), fold.format("COALESCE(m.album_text, '')"))
+            conditions.append(f"({' OR '.join(f'instr({field}, {fold.format(chr(63))}) > 0' for field in fields)})")
+            params.extend([term, term])
+        return " AND ".join(conditions), params
+
     @staticmethod
     def _advanced_search_expression(query: str) -> tuple[str, list[Any]] | None:
         """Build a literal boolean expression for quoted/AND/OR searches.
@@ -903,20 +926,6 @@ class Storage:
                 return raw
         return raw
 
-    def _search_parts(
-        self,
-        payload: SearchIn,
-        *,
-        ad_keywords: list[str] | None = None,
-        literal_text_fallback: bool = False,
-    ) -> tuple[str, list[Any]]:
-        base_where, base_params, ad_where, ad_params = self._search_filters(
-            payload, ad_keywords=ad_keywords, literal_text_fallback=literal_text_fallback
-        )
-        if not ad_where:
-            return base_where, base_params
-        return f"{base_where} AND {ad_where}", [*base_params, *ad_params]
-
     def _search_filters(
         self,
         payload: SearchIn,
@@ -965,15 +974,19 @@ class Storage:
         else:
             fts = self._fts_expression(text_query)
         if fts:
+            literal, literal_params = self._literal_expression(text_query)
+            matches_fts = "m.id IN (SELECT rowid FROM message_search WHERE message_search MATCH ?)"
             if literal_text_fallback:
-                # FTS tokenizes some CJK runs as one term. Keep contiguous queries
-                # literal, but treat whitespace as an AND separator: "音声 舔耳"
+                where.append(literal)
+                params.extend(literal_params)
+            elif CJK_RE.search(text_query):
+                # FTS only sees a CJK word when it stands alone between separators, so
+                # its hits are always incomplete. Whitespace still means AND: "音声 舔耳"
                 # must also match text where the two terms are not adjacent.
-                for term in self._literal_search_terms(text_query):
-                    where.append("(instr(m.text, ?) > 0 OR instr(COALESCE(m.album_text, ''), ?) > 0)")
-                    params.extend([term, term])
+                where.append(f"({matches_fts} OR ({literal}))")
+                params.extend([fts, *literal_params])
             else:
-                where.append("m.id IN (SELECT rowid FROM message_search WHERE message_search MATCH ?)")
+                where.append(matches_fts)
                 params.append(fts)
         ad_where: list[str] = []
         ad_params: list[Any] = []
@@ -984,7 +997,25 @@ class Storage:
                 ad_params.append(keyword)
         return " AND ".join(where), params, " AND ".join(ad_where), ad_params
 
-    def _search_counts(
+    def _sparse_matches(
+        self, db: sqlite3.Connection, where: str, params: list[Any], generation: tuple[Any, ...]
+    ) -> str | None:
+        """Return the matching ids as a JSON array, or None when there are too many to list."""
+
+        cache_key = (generation, where, tuple(params))
+        cached = self._match_cache.get(cache_key, _MISSING)
+        if cached is not _MISSING:
+            return cached
+        ids = [int(row[0]) for row in db.execute(
+            f"SELECT m.id FROM messages m WHERE {where} LIMIT ?", [*params, SPARSE_MATCH_LIMIT + 1]
+        )]
+        result = json.dumps(ids) if len(ids) <= SPARSE_MATCH_LIMIT else None
+        if len(self._match_cache) >= SEARCH_COUNT_CACHE_SIZE:
+            self._match_cache.clear()
+        self._match_cache[cache_key] = result
+        return result
+
+    def _resolve_search(
         self,
         db: sqlite3.Connection,
         payload: SearchIn,
@@ -992,19 +1023,49 @@ class Storage:
         ad_keywords: list[str] | None,
         literal_text_fallback: bool,
         generation: tuple[Any, ...],
+    ) -> tuple[str, list[Any], int, int]:
+        """Return (page filter, params, visible total, total including hidden ads)."""
+
+        def filters(ad_set_form: bool) -> tuple[str, list[Any], str, list[Any]]:
+            return self._search_filters(
+                payload, ad_keywords=ad_keywords, literal_text_fallback=literal_text_fallback, ad_set_form=ad_set_form
+            )
+
+        base_where, base_params, ad_where, ad_params = filters(False)
+        matches = None if base_where == "1=1" else self._sparse_matches(db, base_where, base_params, generation)
+        if matches is None:
+            total, baseline = self._search_counts(db, *filters(True), generation=generation)
+        else:
+            # Counting and paging reuse the listed ids instead of repeating the text
+            # scan, and only these rows need the advertisement lookup.
+            base_where, base_params = "m.id IN (SELECT value FROM json_each(?))", [matches]
+            total, baseline = self._search_counts(
+                db, base_where, base_params, ad_where, ad_params, generation=generation
+            )
+        if ad_where:
+            base_where, base_params = f"{base_where} AND {ad_where}", [*base_params, *ad_params]
+        return base_where, base_params, total, baseline
+
+    def _search_counts(
+        self,
+        db: sqlite3.Connection,
+        base_where: str,
+        base_params: list[Any],
+        ad_where: str,
+        ad_params: list[Any],
+        *,
+        generation: tuple[Any, ...],
     ) -> tuple[int, int]:
         """Return (visible total, total including hidden ads) in a single scan."""
 
-        base_where, base_params, ad_where, ad_params = self._search_filters(
-            payload, ad_keywords=ad_keywords, literal_text_fallback=literal_text_fallback, ad_set_form=True
-        )
         cache_key = (generation, base_where, tuple(base_params), ad_where, tuple(ad_params))
         cached = self._count_cache.get(cache_key)
         if cached is not None:
             return cached
         if ad_where:
+            prefix = AD_LATEST_CTE_SQL if AD_LATEST_SET_SQL in ad_where else ""
             row = db.execute(
-                f"{AD_LATEST_CTE_SQL}SELECT COUNT(*),COALESCE(SUM(CASE WHEN {ad_where} THEN 1 ELSE 0 END),0) "
+                f"{prefix}SELECT COUNT(*),COALESCE(SUM(CASE WHEN {ad_where} THEN 1 ELSE 0 END),0) "
                 f"FROM messages m WHERE {base_where} AND {ALBUM_REPRESENTATIVE_SQL}",
                 [*ad_params, *base_params],
             ).fetchone()
@@ -1023,23 +1084,20 @@ class Storage:
         """Blocking search; callers on the event loop must run it in a worker thread."""
 
         text_query = TAG_RE.sub(" ", payload.query or "")
-        has_fts = bool(self._fts_expression(text_query))
+        # CJK queries already include literal matches, so only other scripts need the fallback.
+        needs_fallback = bool(self._fts_expression(text_query)) and not CJK_RE.search(text_query)
         order = "ASC" if payload.sort_order == "asc" else "DESC"
         with self.read_transaction() as db:
             generation = (self._write_generation, *self._data_stamp())
-            total, baseline = self._search_counts(
+            where, params, total, baseline = self._resolve_search(
                 db, payload, ad_keywords=ad_keywords, literal_text_fallback=False, generation=generation
             )
-            literal_text_fallback = has_fts and total == 0
-            if literal_text_fallback:
-                total, baseline = self._search_counts(
+            if needs_fallback and total == 0:
+                where, params, total, baseline = self._resolve_search(
                     db, payload, ad_keywords=ad_keywords, literal_text_fallback=True, generation=generation
                 )
             rows: list[sqlite3.Row] = []
             if payload.offset < total:
-                where, params = self._search_parts(
-                    payload, ad_keywords=ad_keywords, literal_text_fallback=literal_text_fallback
-                )
                 # SQLite has no statistics about how selective the filters are, so
                 # it may sort every match. When matches are dense, walking the time
                 # index reaches the requested page after only a few rows.
