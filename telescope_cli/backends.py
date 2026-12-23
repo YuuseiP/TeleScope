@@ -10,13 +10,14 @@ import asyncio
 import json
 import os
 import re
-import socket
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any, Callable
 from uuid import uuid4
+
+from telescope_core.ports import port_in_use
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DATA_DIR = ROOT / "data"
@@ -32,25 +33,6 @@ class CliError(RuntimeError):
     def __init__(self, message: str, code: int = EXIT_ERROR):
         super().__init__(message)
         self.code = code
-
-
-def _port_in_use(port: int) -> bool:
-    """Tell whether anything holds a local port, without connecting to it.
-
-    Windows retries refused loopback connections, so probing a closed port burns
-    the whole HTTP timeout. Any bind failure counts as "in use", which only means
-    the port still gets the real HTTP probe.
-    """
-
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as candidate:
-        exclusive = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
-        if exclusive is not None:
-            candidate.setsockopt(socket.SOL_SOCKET, exclusive, 1)
-        try:
-            candidate.bind(("127.0.0.1", port))
-        except OSError:
-            return True
-    return False
 
 
 def _probe(url: str, timeout: float = 0.6) -> bool:
@@ -72,7 +54,7 @@ def find_service(explicit_url: str | None = None) -> str | None:
         return explicit_url.rstrip("/") if _probe(explicit_url, timeout=3) else None
     for port in PROBE_PORTS:
         url = f"http://127.0.0.1:{port}"
-        if _port_in_use(port) and _probe(url):
+        if port_in_use(port) and _probe(url):
             return url
     return None
 

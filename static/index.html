@@ -39,7 +39,7 @@
       <!-- ── 搜索 ─────────────────────────────────────────── -->
       <section class="view active" id="search-view" aria-label="搜索档案">
         <form id="search-form" class="contents" autocomplete="off">
-          <label class="ef-input" id="query-box"><span class="sr-only">搜索词</span><input id="query" name="query" type="search" maxlength="500" spellcheck="false" placeholder="关键词、#标签、&quot;精确短语&quot;，或 AND / OR（& / |）组合…"><i data-ef-icon="search"></i></label>
+          <label class="ef-input" id="query-box"><span class="sr-only">搜索词</span><input id="query" name="query" type="search" maxlength="500" spellcheck="false" placeholder="关键词、#标签、&quot;精确短语&quot;，或 AND / OR（& / |）组合…"><button class="query-go" id="query-go" type="submit" aria-label="搜索" title="搜索"><i data-ef-icon="search"></i></button></label>
           <div class="ef-seg" id="search-mode" role="group" aria-label="搜索模式">
             <button class="ef-seg__opt" type="button" data-mode="full" aria-pressed="true">普通全文</button>
             <button class="ef-seg__opt" type="button" data-mode="natural" aria-pressed="false">自然语言</button>
@@ -59,7 +59,7 @@
           </div>
           <i class="ef-vsep row-sep"></i>
           <div class="ef-caps ef-caps--sm">
-            <label class="ef-caps__tab" id="ads-toggle" aria-selected="false" title="显示被广告规则或同频道重复隐藏的消息"><input id="show-hidden-ads" type="checkbox" class="sr-only"><i data-ef-icon="eye"></i><span>广告/重复</span></label>
+            <label class="ef-caps__tab" id="ads-toggle" aria-selected="false" title="显示被识别为广告、命中关键词或同频道重复而隐藏的消息"><input id="show-hidden-ads" type="checkbox" class="sr-only"><i data-ef-icon="eye"></i><span>广告/重复</span></label>
           </div>
         </div>
         <button class="ef-chip" id="clear-filters" type="button">清除筛选<i data-ef-icon="refresh"></i></button>
@@ -75,11 +75,12 @@
         <label class="ef-input date-box" id="from-box"><span class="date-cap">自</span><input id="from-date" type="date" aria-label="起始日期"></label>
         <label class="ef-input date-box" id="until-box"><span class="date-cap">至</span><input id="until-date" type="date" aria-label="结束日期"></label>
         <input id="sort-order" type="hidden" value="desc">
-        <div class="ef-select ef-select--sm" id="sort-select" aria-label="时间排序">
+        <div class="ef-select ef-select--sm" id="sort-select" aria-label="排序方式">
           <button class="ef-select__btn" type="button" aria-haspopup="listbox"><span>最新优先</span></button>
           <div class="ef-select__menu" role="listbox">
             <button class="ef-select__opt" type="button" role="option" data-value="desc" aria-selected="true"><span>最新优先</span></button>
             <button class="ef-select__opt" type="button" role="option" data-value="asc" aria-selected="false"><span>最早优先</span></button>
+            <button class="ef-select__opt" type="button" role="option" data-value="reactions" aria-selected="false"><span>表情最多</span></button>
           </div>
         </div>
 
@@ -172,6 +173,7 @@
         </div>
 
         <h2 class="ef-heading" id="archive-head"><span>本地档案</span></h2>
+        <button class="cap-act" id="refresh-reactions" type="button" title="重新读取全部已归档消息的表情数量，可以中断，下次接着来">补全表情</button>
         <div class="ef-viewport scroller" id="archive-scroll" data-bar="archive-thumb">
           <p class="list-cap">尚未完成全部历史同步<b id="indexed-count"></b></p>
           <div class="strip-list" id="indexed-channels"></div>
@@ -263,7 +265,7 @@
 
           <h2 class="ef-heading inline-heading"><span>广告筛选</span></h2>
           <form class="settings-form" id="ad-filter-form">
-            <p class="list-cap">关键词命中与同频道重复内容只在搜索结果中隐藏，不会删除本地档案。</p>
+            <p class="list-cap">自动识别出的广告、下面的关键词命中和同频道重复内容只在搜索结果中隐藏，不会删除本地档案。</p>
             <label class="ef-input ef-input--box area-box"><textarea id="ad-filter-keywords" rows="5" spellcheck="false" placeholder="每行一个关键词，例如：&#10;推广&#10;联系我&#10;example.com"></textarea></label>
             <div class="form-actions"><button class="ef-chip" type="submit" data-ef-stay>保存广告规则<i data-ef-icon="save"></i></button></div>
           </form>

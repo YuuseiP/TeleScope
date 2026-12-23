@@ -298,6 +298,34 @@ class RealTelegramGateway:
                 await self._discard_client()
                 await asyncio.sleep(retries)
 
+    async def fetch_reactions(self, dialog: dict[str, Any], before: int, limit: int) -> list[tuple[int, Any]]:
+        """Read one page of history below ``before``: (message id, its current reactions), newest first.
+
+        Looking messages up by id would be exact, but Telegram limits that to about ten messages a second.
+        """
+
+        for attempt in range(3):
+            try:
+                client = await self._connect(getattr(self, "_active_config", {}))
+                entity = await client.get_input_entity(dialog["id"])
+                messages = await client.get_messages(entity, limit=limit, offset_id=before)
+                return [(int(item.id), getattr(item, "reactions", None) or []) for item in messages]
+            except GatewayError:
+                raise
+            except Exception as error:
+                # Telethon already sleeps through short rate limits; longer ones name their duration.
+                wait = getattr(error, "seconds", None)
+                if attempt < 2 and isinstance(wait, int) and wait <= 600:
+                    network_logger().warning("telegram_reactions_rate_limited channel_id=%s seconds=%s", dialog["id"], wait)
+                    await asyncio.sleep(wait + 1)
+                    continue
+                if attempt == 2 or not is_recoverable_history_error(error):
+                    network_logger().warning("telegram_reactions_failed channel_id=%s reason=%s", dialog["id"], gateway_error_code(error))
+                    raise GatewayError(public_gateway_error(error)) from error
+                await self._discard_client()
+                await asyncio.sleep(attempt + 1)
+        raise AssertionError("unreachable")
+
     async def preview_image(self, config: dict[str, Any], channel_id: int, telegram_id: int) -> tuple[bytes, str]:
         """Fetch one visible Telegram photo into memory only; never write media to disk."""
 

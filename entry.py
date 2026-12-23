@@ -13,6 +13,8 @@ import urllib.request
 import webbrowser
 from pathlib import Path
 
+from telescope_core.ports import port_in_use
+
 
 ROOT = Path(__file__).resolve().parent
 REQUIRED = ("fastapi", "telethon", "pydantic", "python_socks", "httpx", "uvicorn")
@@ -32,6 +34,8 @@ def running_telescope_port() -> int | None:
     """Find an already-running TeleScope before opening the shared session again."""
 
     for port in range(8000, 8011):
+        if not port_in_use(port):
+            continue
         try:
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=0.5) as response:
                 if response.status == 200:

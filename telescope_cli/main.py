@@ -22,7 +22,7 @@ MESSAGE_FIELDS = [
 ]
 SEARCH_FIELDS = [
     "id", "channel_id", "channel_username", "channel_title", "telegram_id", "sent_at", "media_type",
-    "grouped_id", "tags", "text", "album_text", "permalink", "bookmarked",
+    "grouped_id", "tags", "reactions", "text", "album_text", "permalink", "bookmarked",
 ]
 EPILOG = """\
 backends:
@@ -102,7 +102,11 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_argument("--tag", "-t", action="append", default=[], help="required #tag; repeatable")
     sub.add_argument("--from", dest="from_date", help="YYYY-MM-DD (inclusive)")
     sub.add_argument("--until", dest="until_date", help="YYYY-MM-DD (inclusive)")
-    sub.add_argument("--sort", choices=("desc", "asc"), default="desc", help="by date (default newest first)")
+    sub.add_argument(
+        "--sort", choices=("desc", "asc", "reactions"), default="desc",
+        help="by date (default newest first), or by the number of reactions",
+    )
+    sub.add_argument("--reaction", default="", metavar="EMOJI", help="with --sort reactions: rank by this emoji only")
     sub.add_argument("--limit", "-n", type=int, default=50, help="rows to return (default 50; paged 200 at a time)")
     sub.add_argument("--offset", type=int, default=0)
     sub.add_argument("--bookmarked", action="store_true", help="only bookmarked messages")
@@ -213,7 +217,8 @@ def cmd_search(backend: Any, args: argparse.Namespace, progress: Progress) -> Re
         raise CliError("--limit must be positive.", 2)
     payload = {
         "query": args.query, "channel_ids": channel_ids, "media_types": args.media, "from_date": args.from_date,
-        "until_date": args.until_date, "sort_order": args.sort, "bookmarked_only": args.bookmarked,
+        "until_date": args.until_date, "sort_order": "reactions" if args.reaction else args.sort, "reaction": args.reaction,
+        "bookmarked_only": args.bookmarked,
         "selected_tags": args.tag, "include_hidden_ads": args.include_hidden_ads,
     }
     items: list[dict[str, Any]] = []

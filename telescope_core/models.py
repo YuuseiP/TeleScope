@@ -27,7 +27,7 @@ class CodeIn(BaseModel):
 class SyncIn(BaseModel):
     channel_ids: list[int] = Field(min_length=1)
     limit_per_channel: int | None = Field(default=2000, ge=1, le=10000)
-    mode: Literal["full", "incremental", "verify"] = "full"
+    mode: Literal["full", "incremental", "verify", "reactions"] = "full"
 
 
 class SearchIn(BaseModel):
@@ -36,7 +36,9 @@ class SearchIn(BaseModel):
     media_types: list[Literal["text", "image", "video", "document", "audio", "link"]] = Field(default_factory=list)
     from_date: str | None = None
     until_date: str | None = None
-    sort_order: Literal["desc", "asc"] = "desc"
+    # "reactions" ranks by one emoji, or by the total when ``reaction`` is empty.
+    sort_order: Literal["desc", "asc", "reactions"] = "desc"
+    reaction: str = Field(default="", max_length=32)
     bookmarked_only: bool = False
     limit: int = Field(default=80, ge=1, le=200)
     offset: int = Field(default=0, ge=0)
@@ -94,7 +96,7 @@ class SyncJob:
     job_id: str
     channel_ids: list[int]
     limit_per_channel: int | None
-    mode: Literal["full", "incremental", "verify"] = "full"
+    mode: Literal["full", "incremental", "verify", "reactions"] = "full"
     state: Literal["queued", "running", "completed", "failed"] = "queued"
     channels_total: int = 0
     channels_completed: int = 0

@@ -188,10 +188,19 @@ _MODEL_CACHE_TTL = 300.0
 _MODEL_DISCOVERY_TIMEOUT = 10.0
 
 
+class SyncYielded(Exception):
+    """A long reaction refresh stepped aside for a message sync and will resume."""
+
+
 class TeleScopeService:
     """The single application object used by every HTTP route."""
 
     SYNC_WRITE_BATCH_SIZE = 50
+    # Telegram returns at most 100 messages per page; the pause keeps a full refresh below its rate limit.
+    REACTION_BATCH_SIZE = 100
+    REACTION_BATCH_PAUSE = 0.5
+    # Newest messages per source whose reactions are read again after every incremental sync.
+    RECENT_REACTIONS = 300
 
     def __init__(self, store: Storage, telegram_gateway: Any = None, ai_gateway: Any = None):
         self.store = store
@@ -199,6 +208,7 @@ class TeleScopeService:
         self.ai = ai_gateway if ai_gateway is not None else HttpxAIGateway()
         self._ai_injected = ai_gateway is not None
         self._sync_tasks: dict[str, asyncio.Task[Any]] = {}
+        self._ad_index_task: asyncio.Task[None] | None = None
         self._download_jobs: dict[str, DownloadJob] = {}
         self._download_tasks: dict[str, asyncio.Task[Any]] = {}
         self._download_lock = asyncio.Lock()
@@ -219,14 +229,30 @@ class TeleScopeService:
         network_logger().info("service_start stage=storage_ready")
         self.store.recover_sync_jobs()
         network_logger().info("service_start stage=sync_recovery_complete")
+        self._ad_index_task = asyncio.create_task(self._refresh_ad_index())
         self._schedule_next_sync()
         # Full-history sources are durable subscriptions. A restart schedules
         # one bounded incremental pass without re-reading their full archives.
-        if not any(job.state in {"queued", "running"} for job in self.store.list_sync_jobs(limit=1000)):
+        if not any(
+            job.state in {"queued", "running"} and job.mode != "reactions" for job in self.store.list_sync_jobs(limit=1000)
+        ):
             await self.create_incremental_sync(automatic=True)
+
+    async def _refresh_ad_index(self) -> None:
+        try:
+            found = await asyncio.to_thread(self.store.refresh_ad_index)
+        except Exception:
+            network_logger().exception("ad_index_refresh_failed")
+        else:
+            if found is not None:
+                network_logger().info("ad_index_refreshed ads=%d", found)
 
     async def stop(self) -> None:
         self._stopping = True
+        if self._ad_index_task is not None:
+            # The worker thread cannot be cancelled and still has the archive open.
+            await self._ad_index_task
+            self._ad_index_task = None
         tasks = list(self._sync_tasks.values())
         for task in tasks:
             task.cancel()
@@ -446,6 +472,8 @@ class TeleScopeService:
 
     async def create_sync(self, payload: SyncIn) -> dict[str, Any]:
         requested = list(dict.fromkeys(payload.channel_ids))
+        if payload.mode == "reactions" and not hasattr(self.telegram, "fetch_reactions"):
+            raise ApiError(503, "This Telegram gateway cannot read reactions.")
         dialogs = self.store.scanned_dialogs(requested) if payload.mode == "full" else self.store.indexed_channels(requested)
         if len(dialogs) != len(requested):
             raise ApiError(400, "The selected source is not available for this sync.")
@@ -481,6 +509,41 @@ class TeleScopeService:
             automatic, len(channel_ids), result.get("job_id"),
         )
         return result
+
+    async def create_reaction_refresh(self, *, limit: int | None = None, channel_ids: list[int] | None = None) -> dict[str, Any] | None:
+        """Re-read reaction counts of archived messages, for every message unless ``limit`` is set."""
+
+        sizes = {int(channel["id"]): int(channel["message_count"]) for channel in self.store.channels()}
+        chosen = [item for item in (sizes if channel_ids is None else channel_ids) if sizes.get(item)]
+        if not chosen:
+            return None
+        # Small sources first, so most of them are done early.
+        chosen.sort(key=sizes.__getitem__)
+        return await self.create_sync(SyncIn(channel_ids=chosen, limit_per_channel=limit, mode="reactions"))
+
+    async def _refresh_reactions(self, dialog: dict[str, Any], job: SyncJob, result: dict[str, Any]) -> None:
+        channel_id = int(dialog["id"])
+        bounds = self.store.sync_bounds(channel_id)
+        while bounds and (job.limit_per_channel is None or int(result.get("processed", 0)) < job.limit_per_channel):
+            room = self.REACTION_BATCH_SIZE
+            if job.limit_per_channel is not None:
+                room = min(room, job.limit_per_channel - int(result.get("processed", 0)))
+            before = int(result.get("cursor") or int(bounds["last_id"]) + 1)
+            page = [item for item in await self.telegram.fetch_reactions(dialog, before, room) if item[0] >= int(bounds["first_id"])]
+            if not page:
+                break
+            reacted = self.store.save_reactions(channel_id, dict(page))
+            # The cursor survives restarts, so a resumed job continues where it stopped.
+            result["cursor"] = min(number for number, _ in page)
+            result["processed"] = int(result.get("processed", 0)) + len(page)
+            result["reacted"] = int(result.get("reacted", 0)) + reacted
+            job.messages_processed += len(page)
+            job.current = {"channel_id": channel_id, "title": dialog["title"], "processed": result["processed"], "target": job.limit_per_channel}
+            self.store.save_sync_job(job)
+            waiting = self.store.next_queued_sync_job()
+            if waiting is not None and waiting.mode != "reactions":
+                raise SyncYielded
+            await asyncio.sleep(self.REACTION_BATCH_PAUSE)
 
     async def create_verification_sync(self, channel_id: int) -> dict[str, Any]:
         """Re-read one local source to repair missing or changed remote records."""
@@ -680,6 +743,8 @@ class TeleScopeService:
             dialogs = self.store.scanned_dialogs(job.channel_ids) if job.mode == "full" else self.store.indexed_channels(job.channel_ids)
             if len(dialogs) != len(set(job.channel_ids)):
                 raise ApiError(400, "The selected source is not in the last scan.")
+            if job.mode == "reactions":
+                dialogs.sort(key=lambda dialog: job.channel_ids.index(int(dialog["id"])))
             job.channels_total = len(dialogs)
             job.state = "running"
             job.error = None
@@ -699,7 +764,11 @@ class TeleScopeService:
                     job.current = {"channel_id": dialog["id"], "title": dialog["title"], "processed": result.get("processed", 0), "target": job.limit_per_channel}
                     self.store.save_sync_job(job)
                     try:
-                        result["strategy"] = await self._sync_archive_windows(iter_method, dialog, job, remote_ids)
+                        if job.mode == "reactions":
+                            await self._refresh_reactions(dialog, job, result)
+                            result["strategy"] = "reactions"
+                        else:
+                            result["strategy"] = await self._sync_archive_windows(iter_method, dialog, job, remote_ids)
                         if local_ids_before is not None and remote_ids is not None:
                             result["verification"] = {
                                 "verified": True,
@@ -709,12 +778,13 @@ class TeleScopeService:
                                 "local_only_count": len(local_ids_before - remote_ids),
                             }
                         result["state"] = "completed"
-                        self.store.mark_channel_sync_completed(
-                            dialog["id"], completed_full_history=job.mode in {"full", "verify"} and job.limit_per_channel is None
-                        )
+                        if job.mode != "reactions":
+                            self.store.mark_channel_sync_completed(
+                                dialog["id"], completed_full_history=job.mode in {"full", "verify"} and job.limit_per_channel is None
+                            )
                         job.channels_completed = sum(1 for item in job.results if item.get("state") == "completed")
                         self.store.save_sync_job(job)
-                    except asyncio.CancelledError:
+                    except (asyncio.CancelledError, SyncYielded):
                         raise
                     except Exception as error:
                         result["state"] = "failed"
@@ -722,14 +792,24 @@ class TeleScopeService:
                         job.channels_completed = sum(1 for item in job.results if item.get("state") == "completed")
                         self.store.save_sync_job(job)
                     finally:
-                        self.store.refresh_tag_dictionary()
-                        result["integrity"] = self.store.verify_message_id_order(int(dialog["id"]))
+                        if job.mode != "reactions":
+                            result["integrity"] = self.store.verify_message_id_order(int(dialog["id"]))
                         self.store.save_sync_job(job)
             else:
                 await self._run_gateway_sync(pending, job)
+            if job.mode != "reactions" and job.messages_processed:
+                # One scan for the whole job, off the event loop: it takes seconds on a large archive.
+                await asyncio.to_thread(self.store.refresh_tag_dictionary)
             job.state = "completed" if all(item.get("state") == "completed" for item in job.results) else "failed"
             if job.state == "failed":
                 job.error = "One or more sources failed; see the per-source results."
+            job.current = None
+            self.store.save_sync_job(job)
+            if job.mode == "incremental" and hasattr(self.telegram, "fetch_reactions"):
+                # Reactions keep arriving after a post was archived, so revisit the recent ones.
+                await self.create_reaction_refresh(limit=self.RECENT_REACTIONS, channel_ids=job.channel_ids)
+        except SyncYielded:
+            job.state = "queued"
             job.current = None
             self.store.save_sync_job(job)
         except asyncio.CancelledError:
@@ -914,7 +994,7 @@ class TeleScopeService:
         return deterministic, "dictionary"
 
     async def ai_search(self, payload: AiSearchIn) -> dict[str, Any]:
-        dictionary = self.store.tag_dictionary()
+        dictionary = await asyncio.to_thread(self.store.tag_dictionary)
         vocabulary = dictionary["tags"]
         requested_tags = self._validate_ai_tags(payload.selected_tags, vocabulary)
         should_interpret = bool(payload.use_ai and payload.query.strip() and not requested_tags)

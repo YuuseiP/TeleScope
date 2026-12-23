@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from contextlib import asynccontextmanager
 from pathlib import Path
 from time import perf_counter
@@ -168,7 +169,16 @@ def create_app(data_dir: str | Path | None = None, telegram_gateway: Any = None,
 
     @application.get("/api/tags")
     async def tags(request: Request) -> dict[str, Any]:
-        return request.app.state.service.store.tag_dictionary()
+        return await asyncio.to_thread(request.app.state.service.store.tag_dictionary)
+
+    @application.get("/api/reactions")
+    async def reactions(request: Request) -> dict[str, Any]:
+        return await asyncio.to_thread(request.app.state.service.store.reaction_kinds)
+
+    @application.post("/api/reactions/refresh", status_code=202)
+    async def refresh_reactions(request: Request) -> dict[str, Any]:
+        result = await request.app.state.service.create_reaction_refresh()
+        return result or {"state": "completed", "channels_total": 0, "channels_completed": 0, "messages_processed": 0, "mode": "reactions"}
 
     @application.get("/api/ad-filters")
     async def get_ad_filters(request: Request) -> dict[str, Any]:

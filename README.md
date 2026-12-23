@@ -33,13 +33,17 @@ python -m venv .venv
 2. 在连接设置中填写 Telegram API ID、API Hash、手机号以及 Clash 的 SOCKS5 或 HTTP CONNECT 地址。
 3. 完成验证码登录。会话保存在本机，正常重启会复用已保存的登录状态。
 4. 扫描当前账号可访问的频道和群组，使用频道/群组分类按需勾选来源后开始同步。
-5. 在搜索页使用普通全文、频道、媒体类型、日期和收藏筛选；结果可打开原 Telegram 链接、收藏或取消收藏。
+5. 在搜索页使用普通全文、频道（可全选、反选）、媒体类型、日期和收藏筛选，按时间或消息表情排序；结果可打开原 Telegram 链接、收藏或取消收藏。
 
 “全部历史消息”会将每个所选来源的同步上限设为无限。完成后，该来源会移入“已同步完整历史”区，保存最大的 Telegram 消息 ID，并在每次应用启动时自动使用该游标读取新消息；“更新已同步频道”可立即触发相同的低消耗增量更新。同步任务按频道报告当前进度、已处理消息数、写入数和错误；相同 Telegram 消息 ID 会更新而不是重复写入。任务状态会持久化，重启后不会丢失已经写入的普通档案。
 
 ## 搜索与数据
 
-普通搜索直接使用本地 FTS5 和结构化筛选条件。标签从消息正文中提取到 `local_tags`，`GET /api/tags` 返回完整字典、计数和稳定版本。重复重建字典不会制造新的版本变化；删除频道会级联删除该频道的消息、FTS 记录、收藏和标签计数，但不会删除 Telegram 原消息或其他频道的数据。
+普通搜索直接使用本地 FTS5 和结构化筛选条件。标签从消息正文中提取到 `local_tags`，`GET /api/tags` 返回字典、计数和稳定版本；不含任何文字的编号（`#001`、`#_072q`）不进字典，但消息原文不变，仍能搜到。重复重建字典不会制造新的版本变化；删除频道会级联删除该频道的消息、FTS 记录、收藏和标签计数，但不会删除 Telegram 原消息或其他频道的数据。
+
+广告按正文自动识别（`telescope_core/ads.py`）：开头就是机场、AI 伴侣、赌博等推销内容，并且带价格、行动号召或邀请码链接的消息会被隐藏；只在页脚带赞助链接的正常消息不受影响。同一频道里重复的广告和设置页的自定义关键词也会隐藏，搜索页的「广告/重复」可以全部显示。改动规则后把 `AD_RULES_VERSION` 加 1，下次启动会重新检查整个档案。
+
+消息表情（reaction）在同步时一并保存，搜索结果可以按表情总数或某一种表情的数量排序；没有表情的消息按时间排在后面，相册按整组计算。表情会继续增加，所以每次增量同步后会重读每个来源最近 300 条；来源页的「补全表情」会重读全部已归档消息，每秒约 80～100 条，新的消息同步会插到它前面，中断后从上次的位置继续。
 
 迁移现有数据库时会保留普通频道、消息、扫描结果、FTS、收藏和标签数据，并删除旧的 AI 文档、摘要、向量及索引任务表。新架构不存在逐消息 AI 索引后台任务。
 
@@ -66,7 +70,8 @@ AI 设置保留 `local`、`cloud` 和 `hybrid` 模式。模型列表需要用户
 - `GET /api/status`、`GET/POST /api/settings`、`POST /api/auth/send-code`、`POST /api/auth/verify`
 - `GET /api/dialogs`、`POST /api/channels/scan`、`GET /api/channels`、`DELETE /api/channels/{channel_id}`
 - `GET /api/sync`、`POST /api/sync`、`POST /api/sync/incremental`、`GET /api/sync/{job_id}`
-- `GET /api/tags`、`POST /api/search`、`POST /api/ai/search`
+- `GET /api/tags`、`POST /api/search`（`sort_order` 为 `desc`、`asc` 或 `reactions`，`reaction` 指定一种表情）、`POST /api/ai/search`
+- `GET /api/reactions`（档案里出现过的表情）、`POST /api/reactions/refresh`（补全表情任务，进度见 `GET /api/sync`）
 - `POST /api/messages/{message_id}/bookmark`
 - `GET /api/channels/{channel}/messages`（按频道导出，`channel` 可为 ID 或用户名，参数 `since_id`、`until_id`、`media`、`limit`、`newest_first`）
 - `POST /api/media/download`、`GET /api/media/download`、`GET /api/media/download/{job_id}`（显式媒体下载任务，进度只保存在内存）
@@ -95,7 +100,7 @@ AI 设置保留 `local`、`cloud` 和 `hybrid` 模式。模型列表需要用户
 | `channels` | `ts channels -f table` | 已同步来源：条数、是否完整历史、最大消息 ID |
 | `sync` | `ts sync @channel --all --wait` | 同步消息（不下载媒体）；`--limit N`（默认 2000）、`--incremental`（不带来源时更新全部完整历史来源） |
 | `sync-status` | `ts sync-status <job_id>` | 单个任务进度；不带 ID 列出最近任务 |
-| `search` | `ts search "舔耳" -c @channel -m audio --from 2026-01-01 -n 100 --fields telegram_id,text,permalink` | 与界面相同的全文 + 筛选搜索，相册折叠成一条；中文、日文、韩文按包含匹配（不分词，英文字母不分大小写），空格表示同时包含；`--tag`、`--sort`、`--offset`、`--include-hidden-ads` |
+| `search` | `ts search "舔耳" -c @channel -m audio --from 2026-01-01 -n 100 --fields telegram_id,text,permalink` | 与界面相同的全文 + 筛选搜索，相册折叠成一条；中文、日文、韩文按包含匹配（不分词，英文字母不分大小写），空格表示同时包含；`--tag`、`--sort desc\|asc\|reactions`、`--reaction ❤`、`--offset`、`--include-hidden-ads` |
 | `messages` | `ts messages @channel -m audio,video --since-id 1200 -f jsonl` | 按 Telegram 消息 ID 顺序导出一个来源的全部消息（相册不折叠），字段含 `telegram_id`、`sent_at`、`media_type`、`tags`、`text`、`permalink` |
 | `tags` | `ts tags --filter 音声 --min-count 10` | 标签字典与计数 |
 | `download` | `ts download @channel 1234 1240 --out D:\media --connections 8 --parallel-files 2` | 下载指定消息的媒体（音频、视频、文件、图片），默认连同整个相册；`--no-album`、`--media audio,video` |
@@ -104,7 +109,7 @@ AI 设置保留 `local`、`cloud` 和 `hybrid` 模式。模型列表需要用户
 
 ## 测试
 
-测试只使用 `tempfile.TemporaryDirectory`、内存 ASGI 客户端和注入的假 Telegram/AI 网关，不访问本地运行数据、真实凭据或真实网络。测试覆盖迁移、扫描后选择同步、命令行双后端与媒体下载（并行分块、断点续传）、全部历史、进度持久化、增量写入、链接、相册去重、删除级联、并发保护、收藏、FTS/组合筛选、标签白名单与放宽轨迹、配置、模型发现缓存、超时和混合回退，以及前端请求契约。
+测试只使用 `tempfile.TemporaryDirectory`、内存 ASGI 客户端和注入的假 Telegram/AI 网关，不访问本地运行数据、真实凭据或真实网络。测试覆盖迁移、扫描后选择同步、命令行双后端与媒体下载（并行分块、断点续传）、全部历史、进度持久化、增量写入、链接、相册去重、删除级联、并发保护、收藏、FTS/组合筛选、标签白名单与放宽轨迹、广告识别、消息表情的保存与排序、配置、模型发现缓存、超时和混合回退，以及前端请求契约。
 
 ```powershell
 py -m unittest discover -s tests -v

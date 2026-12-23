@@ -29,7 +29,7 @@
   const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
   const isRecord = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
   const state = {
-    activeView: 'search', channels: [], searchGroups: [], activeSearchGroupId: '', groupEditorId: '', groupEditorChannels: new Set(), dialogs: [], selectedChannels: new Set(),
+    activeView: 'search', channels: [], searchGroups: [], activeSearchGroupId: '', groupEditorId: '', groupEditorChannels: new Set(), dialogs: [], selectedChannels: new Set(), noChannels: false, reactionKinds: [],
     selectedDialogs: new Set(), dialogKind: 'all', mediaTypes: new Set(Object.keys(MEDIA_LABELS)), showHiddenAds: false,
     searchMode: 'full', searchSequence: 0, searchController: null, searchBusy: false,
     page: { offset: 0, total: 0 }, itemsById: new Map(),
@@ -337,7 +337,7 @@
         activeSearchGroupId: typeof parsed.activeSearchGroupId === 'string' ? parsed.activeSearchGroupId.slice(0, 64) : '',
         fromDate: typeof parsed.fromDate === 'string' ? parsed.fromDate.slice(0, 10) : '',
         untilDate: typeof parsed.untilDate === 'string' ? parsed.untilDate.slice(0, 10) : '',
-        sortOrder: parsed.sortOrder === 'asc' ? 'asc' : 'desc',
+        sortOrder: cleanSort(parsed.sortOrder),
         threshold: Math.min(200, Math.max(1, Number(parsed.threshold) || 12)),
         syncJobId: typeof parsed.syncJobId === 'string' ? parsed.syncJobId.slice(0, 120) : null,
       };
@@ -345,6 +345,27 @@
       try { localStorage.removeItem(STORAGE_KEY); } catch (__) { /* storage is optional */ }
       return {};
     }
+  }
+  /* ---------- Sorting: by date, or by reactions ("reactions" = total, "reactions:<emoji>" = one emoji) ---------- */
+  function cleanSort(value) { return value === 'asc' || /^reactions(:.{1,32})?$/u.test(String(value || '')) ? value : 'desc'; }
+  // The archive stores emoji without the presentation selector; add it back so ❤ is drawn in colour.
+  function reactionLabel(emoji) { return emoji === 'custom' ? '自定义表情' : emoji + '\uFE0F'; }
+  function renderSortMenu() {
+    const menu = $('#sort-select .ef-select__menu'); const value = $('#sort-order').value;
+    const options = [['desc', '最新优先'], ['asc', '最早优先'], ['reactions', '表情最多'], ...state.reactionKinds.map((kind) => ['reactions:' + kind.emoji, reactionLabel(kind.emoji) + ' 最多'])];
+    if (menu) menu.innerHTML = options.map(([key, label]) => selectOption(key, label, key === value)).join('');
+    setSelectValue($('#sort-select'), value, value.startsWith('reactions:') ? reactionLabel(value.slice(10)) + ' 最多' : undefined);
+  }
+  async function loadReactionKinds() {
+    try {
+      const data = await request('/api/reactions', { validate: (body) => Array.isArray(body?.items) });
+      state.reactionKinds = data.items.filter((kind) => isRecord(kind) && typeof kind.emoji === 'string').slice(0, 30);
+      renderSortMenu();
+    } catch (_) { /* sorting by date and by total still works */ }
+  }
+  function reactionMarkup(item) {
+    const list = Array.isArray(item.reactions) ? item.reactions.slice(0, 10) : [];
+    return list.map(([emoji, count]) => '<span class="reaction">' + escapeHtml(reactionLabel(String(emoji))) + '<b class="ef-num">' + numberText(count, '0') + '</b></span>').join('');
   }
   function persistState() {
     try {
@@ -365,10 +386,10 @@
     state.selectedChannels = new Set(stored.channelIds || []); state.activeSearchGroupId = stored.activeSearchGroupId || ''; state.mediaTypes = new Set(stored.mediaTypes || Object.keys(MEDIA_LABELS));
     state.tags.threshold = stored.threshold || 12; state.sync.jobId = stored.syncJobId || null;
     $('#query').value = stored.query || ''; $('#from-date').value = stored.fromDate || ''; $('#until-date').value = stored.untilDate || '';
-    $('#sort-order').value = stored.sortOrder === 'asc' ? 'asc' : 'desc';
+    $('#sort-order').value = cleanSort(stored.sortOrder);
     $('#minimum-results').value = String(state.tags.threshold);
     setSegValue($('#search-mode'), state.searchMode, 'mode');
-    setSelectValue($('#sort-select'), $('#sort-order').value);
+    renderSortMenu();
     syncMediaChips();
   }
   function loadingMarkup(label) {
@@ -391,20 +412,22 @@
     setSearchState(message, 'attention'); persistState();
   }
   function setSearchBusy(busy, mode = state.searchMode) {
-    state.searchBusy = busy; $('#results').setAttribute('aria-busy', String(busy)); $('#search-button').disabled = busy;
+    state.searchBusy = busy; $('#results').setAttribute('aria-busy', String(busy)); $('#search-button').disabled = busy; $('#query-go').disabled = busy;
     $('#cancel-search').classList.toggle('hidden', !busy);
     $('#search-button .ef-btn__label').textContent = busy ? (mode === 'natural' ? '理解并搜索…' : '搜索中…') : '提交搜索';
     if (busy) setSearchState(mode === 'natural' ? '自然语言请求进行中' : '全文请求进行中', 'loading');
   }
 
   function searchPayload(offset = 0, natural = false) {
+    const [sortOrder, reaction = ''] = $('#sort-order').value.split(':');
     const payload = {
       query: $('#query').value.trim(),
       channel_ids: [...state.selectedChannels].map(Number).filter((value) => Number.isFinite(value)),
       media_types: [...state.mediaTypes],
       from_date: $('#from-date').value || null,
       until_date: $('#until-date').value || null,
-      sort_order: $('#sort-order').value,
+      sort_order: sortOrder,
+      reaction,
       include_hidden_ads: state.showHiddenAds,
       limit: PAGE_SIZE,
       offset,
@@ -487,7 +510,7 @@
       + '<header class="result-meta"><b>' + escapeHtml(channel) + '</b><span class="ef-tag">' + escapeHtml(media) + '</span><time class="ef-num">' + formatStamp(item.sent_at) + '</time></header>'
       + preview + videoPreview
       + '<p class="ef-bubble result-text">' + text + '</p>'
-      + '<footer class="result-foot"><div class="result-tags">' + (tags || '<span class="muted-text">无本地标签</span>') + reasons + '</div>'
+      + '<footer class="result-foot"><div class="result-tags">' + reactionMarkup(item) + (tags || '<span class="muted-text">无本地标签</span>') + reasons + '</div>'
       + '<div class="result-actions">'
       + (link ? '<a class="ef-bare" href="' + escapeAttr(link) + '" target="_blank" rel="noopener noreferrer" title="在 Telegram 中打开" aria-label="在 Telegram 中打开">' + iconMarkup('external') + '</a>' : '')
       + bookmarkMarkup(bookmark)
@@ -504,7 +527,7 @@
     return '<div class="detail-meta"><b>' + escapeHtml(channel) + '</b><span class="ef-tag">' + escapeHtml(media) + '</span><time>' + formatStamp(item.sent_at) + '</time></div>'
       + image + video
       + '<div class="detail-text">' + renderMessageText(item.text || item.album_text || '无文字说明') + '</div>'
-      + '<div class="detail-tags">' + (tags || '<span class="muted-text">无本地标签</span>') + reasons + '</div>'
+      + '<div class="detail-tags">' + reactionMarkup(item) + (tags || '<span class="muted-text">无本地标签</span>') + reasons + '</div>'
       + '<p class="detail-note">' + (link ? '原消息链接保持可用。' : '这条消息没有可用的 Telegram 跳转链接。') + '</p>';
   }
   function detailFootMarkup(item) {
@@ -719,25 +742,34 @@
   }
 
   /* ---------- Channel scope: capsule + pop-out checklist ---------- */
+  // An empty selectedChannels means every channel; noChannels marks the case where nothing is ticked.
+  const NO_CHANNELS_HINT = '还没选频道 · 至少勾选一个';
+  function isChannelSelected(id) { return !state.noChannels && (state.selectedChannels.size === 0 || state.selectedChannels.has(String(id))); }
+  function channelCountText() { return state.noChannels ? '0' : state.selectedChannels.size === 0 ? '全部' : String(state.selectedChannels.size); }
+  function pickChannels(ids) {
+    const picked = new Set(ids.map(String));
+    state.noChannels = picked.size === 0;
+    state.selectedChannels = picked.size === state.channels.length ? new Set() : picked;
+    state.activeSearchGroupId = ''; renderSearchGroups(); syncChannelMenuChecks();
+    markSearchDirty(state.noChannels ? NO_CHANNELS_HINT : undefined);
+  }
   function renderChannelMenu() {
     const menu = $('#channel-menu');
-    const allSelected = state.selectedChannels.size === 0;
-    $('#channel-count').textContent = allSelected ? '全部' : String(state.selectedChannels.size);
+    $('#channel-count').textContent = channelCountText();
     if (!state.channels.length) { menu.innerHTML = '<div class="empty-mini">尚无已索引来源。</div>'; return; }
-    const reset = '<button class="pick-row pick-row--all" type="button" data-clear-channels="true"><span>全部已索引频道</span><small>' + state.channels.length + '</small></button>';
+    const head = '<div class="pick-row pick-row--all"><span>全部已索引频道</span><button class="pick-act" type="button" data-pick-channels="all">全选</button><button class="pick-act" type="button" data-pick-channels="invert">反选</button><small>' + state.channels.length + '</small></div>';
     const rows = state.channels.map((channel) => {
       const id = String(channel.id);
-      const checked = allSelected || state.selectedChannels.has(id);
+      const checked = isChannelSelected(id);
       return '<label class="pick-row"><input class="sr-only" type="checkbox" value="' + escapeAttr(id) + '" ' + (checked ? 'checked' : '') + '><i class="check" data-ef-icon="check"></i><span>' + escapeHtml(channel.title || channel.name || id) + '</span><small>' + numberText(channel.message_count, '0') + '</small></label>';
     }).join('');
-    menu.innerHTML = reset + rows;
+    menu.innerHTML = head + rows;
     ef('icons', menu);
   }
   // Ticking a row must not rebuild the open panel (that would replay its fade-in); only refresh the marks.
   function syncChannelMenuChecks() {
-    const allSelected = state.selectedChannels.size === 0;
-    $('#channel-count').textContent = allSelected ? '全部' : String(state.selectedChannels.size);
-    $$('#channel-menu input[type="checkbox"]').forEach((input) => { input.checked = allSelected || state.selectedChannels.has(String(input.value)); });
+    $('#channel-count').textContent = channelCountText();
+    $$('#channel-menu input[type="checkbox"]').forEach((input) => { input.checked = isChannelSelected(input.value); });
   }
   function closeChannelMenu() {
     const menu = $('#channel-menu');
@@ -802,7 +834,7 @@
       const data = await request('/api/search-groups', { validate: Array.isArray });
       state.searchGroups = data.filter((group) => isRecord(group) && typeof group.id === 'string' && Array.isArray(group.channel_ids));
       const active = state.searchGroups.find((group) => group.id === state.activeSearchGroupId);
-      if (active) state.selectedChannels = new Set(active.channel_ids.map(String));
+      if (active) { state.selectedChannels = new Set(active.channel_ids.map(String)); state.noChannels = false; }
       else state.activeSearchGroupId = '';
       if (state.groupEditorId && !state.searchGroups.some((group) => group.id === state.groupEditorId)) state.groupEditorId = '';
       if (state.groupEditorId) editSearchGroup(state.groupEditorId); else renderSearchGroups();
@@ -812,7 +844,7 @@
   function applySearchGroup(groupId) {
     const group = state.searchGroups.find((item) => item.id === groupId);
     state.activeSearchGroupId = group ? group.id : '';
-    state.selectedChannels = new Set(group ? group.channel_ids.map(String) : []);
+    state.selectedChannels = new Set(group ? group.channel_ids.map(String) : []); state.noChannels = false;
     renderSearchGroups(); renderChannelMenu(); markSearchDirty(group ? '已切换至搜索组“' + group.name + '”' : '已切换至全部已索引频道');
   }
   async function saveSearchGroupEditor(event) {
@@ -877,11 +909,7 @@
     }
   }
   function updateChannelSelection(id, checked) {
-    const allIds = state.channels.map((channel) => String(channel.id));
-    if (state.selectedChannels.size === 0) state.selectedChannels = new Set(allIds);
-    if (checked) state.selectedChannels.add(String(id)); else state.selectedChannels.delete(String(id));
-    if (state.selectedChannels.size === allIds.length) state.selectedChannels.clear();
-    state.activeSearchGroupId = ''; renderSearchGroups(); syncChannelMenuChecks(); markSearchDirty();
+    pickChannels(state.channels.map((channel) => String(channel.id)).filter((item) => (item === String(id) ? checked : isChannelSelected(item))));
   }
   function renderDialogFilters() {
     const host = $('#dialog-kind-filter');
@@ -999,7 +1027,7 @@
     target.innerHTML = jobs.length ? jobs.map((job) => {
       const id = syncJobIdentifier(job);
       const label = job.state === 'running' ? '同步中' : job.state === 'queued' ? '排队' : job.state === 'completed' ? '已完成' : '失败';
-      const mode = job.mode === 'verify' ? '校验补全' : job.mode === 'incremental' ? '增量更新' : '历史同步';
+      const mode = job.mode === 'verify' ? '校验补全' : job.mode === 'reactions' ? '更新表情' : job.mode === 'incremental' ? '增量更新' : '历史同步';
       const total = Number(job.channels_total || 0); const done = Number(job.channels_completed || 0);
       const progress = job.state === 'completed' ? 1 : total ? Math.min(1, done / total) : 0;
       return '<div class="ef-task" data-state="' + (job.state === 'completed' ? 'done' : '') + '" data-job-state="' + escapeAttr(job.state || '') + '" data-sync-job="' + escapeAttr(id) + '" style="--ef-p:' + progress.toFixed(3) + '">'
@@ -1091,11 +1119,18 @@
       if (['queued', 'running'].includes(job.state)) scheduleSyncPoll();
       else {
         state.sync.jobId = null; persistState(); updateSyncButton(); await loadChannels();
-        if (job.state === 'completed') {
+        if (job.mode === 'reactions') void loadReactionKinds();
+        if (job.state === 'completed' && job.mode === 'reactions') setGlobalStatus('表情数量已更新。', 'ok');
+        else if (job.state === 'completed') {
           setGlobalStatus('同步完成，档案已更新。', 'ok');
           showToast('同步完成，共读取 ' + Number(job.messages_processed || 0).toLocaleString('zh-CN') + ' 条消息。', 'ok');
         } else {
           setGlobalStatus(job.error || '同步结束但存在失败来源。', 'error'); showToast(job.error || '同步结束但存在失败来源。', 'error');
+        }
+        if (job.mode === 'incremental') {
+          // The service queues a short reaction refresh after an incremental sync; follow it too.
+          const next = findActiveSyncJob(await request('/api/sync', { validate: isRecord }));
+          if (next && !state.sync.jobId) { applyRecoveredSyncJob(next); state.sync.resumeAfterRecovery = true; }
         }
       }
     } catch (error) {
@@ -1165,6 +1200,16 @@
     form.classList.toggle('is-ready', ready);
     $$('input, button', form).forEach((element) => { element.disabled = !ready; });
     $('#code-form-state').textContent = message || (ready ? '验证码已发送' : '请先发送验证码');
+  }
+  async function refreshReactions() {
+    if (state.sync.starting) return;
+    if (!(await confirmAction('重新读取全部已归档消息的表情数量？几十万条消息要一个多小时，在后台进行，不影响搜索；中途关掉，下次启动会接着来。', { yes: '开始补全' }))) return;
+    try {
+      const result = await request('/api/reactions/refresh', { method: 'POST', body: JSON.stringify({}) });
+      if (!syncJobIdentifier(result)) { showToast('本地还没有消息', 'ok'); return; }
+      state.sync.jobId = syncJobIdentifier(result); state.sync.job = result; state.sync.retry = 0;
+      mergeSyncJob(result); persistState(); renderSyncProgress(result); updateSyncButton(); await pollSync();
+    } catch (error) { setGlobalStatus(error.message, error.kind === 'offline' ? 'offline' : 'error'); showToast(error.message, error.kind === 'offline' ? 'offline' : 'error'); }
   }
   async function startIncrementalSync() {
     if (state.sync.starting) return;
@@ -1372,6 +1417,7 @@
     finally { button.disabled = false; }
   }
   async function runSearch({ reset = true, modeOverride = null, explicit = true } = {}) {
+    if (state.noChannels) { setSearchState(NO_CHANNELS_HINT, 'attention'); return; }
     const query = $('#query').value.trim(); const mode = modeOverride || state.searchMode;
     const hasEffectiveTags = state.tags.effective.length > 0;
     const natural = mode === 'natural' && explicit && (Boolean(query) || hasEffectiveTags);
@@ -1461,7 +1507,7 @@
     });
     $('#from-date').addEventListener('change', () => markSearchDirty());
     $('#until-date').addEventListener('change', () => markSearchDirty());
-    bindSelect($('#sort-select'), (value, option) => { $('#sort-order').value = option.dataset.value === 'asc' ? 'asc' : 'desc'; persistState(); void runSearch({ reset: true, explicit: false }); });
+    bindSelect($('#sort-select'), (value, option) => { $('#sort-order').value = cleanSort(option.dataset.value); persistState(); void runSearch({ reset: true, explicit: false }); });
     $('#minimum-results').addEventListener('input', () => { state.tags.threshold = Math.min(200, Math.max(1, Number($('#minimum-results').value) || 1)); persistState(); });
     $('#tag-filter').addEventListener('input', () => { state.tags.filter = $('#tag-filter').value.trim().toLowerCase(); state.tags.dictionaryLimit = TAG_DICTIONARY_PAGE_SIZE; renderTagDictionary(); });
     $('#tag-dictionary').addEventListener('click', handleDictionaryAction); $('#ranked-tags').addEventListener('click', handleTagAction); $('#effective-tags').addEventListener('click', handleTagAction);
@@ -1473,7 +1519,7 @@
     });
     $('#clear-filters').addEventListener('click', () => {
       $('#query').value = ''; $('#from-date').value = ''; $('#until-date').value = ''; $('#sort-order').value = 'desc'; setSelectValue($('#sort-select'), 'desc');
-      state.selectedChannels.clear(); state.activeSearchGroupId = ''; state.mediaTypes = new Set(Object.keys(MEDIA_LABELS));
+      state.selectedChannels.clear(); state.noChannels = false; state.activeSearchGroupId = ''; state.mediaTypes = new Set(Object.keys(MEDIA_LABELS));
       syncMediaChips(); renderSearchGroups(); renderChannelMenu(); markSearchDirty('筛选已清除 · 提交搜索');
     });
     $('#load-more').addEventListener('click', () => { if (!state.searchBusy && state.page.offset < state.page.total) void runSearch({ reset: false, explicit: true }); });
@@ -1482,7 +1528,10 @@
       event.stopPropagation(); const menu = $('#channel-menu'); const closed = menu.classList.toggle('hidden'); $('#channel-picker').setAttribute('aria-expanded', String(!closed));
     });
     $('#channel-menu').addEventListener('change', (event) => { if (event.target.matches('input[type="checkbox"]')) updateChannelSelection(event.target.value, event.target.checked); });
-    $('#channel-menu').addEventListener('click', (event) => { if (event.target.closest('[data-clear-channels]')) { state.selectedChannels.clear(); state.activeSearchGroupId = ''; renderSearchGroups(); syncChannelMenuChecks(); markSearchDirty(); } });
+    $('#channel-menu').addEventListener('click', (event) => {
+      const mode = event.target.closest('[data-pick-channels]')?.dataset.pickChannels;
+      if (mode) pickChannels(state.channels.map((channel) => String(channel.id)).filter((id) => mode === 'all' || !isChannelSelected(id)));
+    });
     bindSelect($('#search-group-picker'), (value, option) => applySearchGroup(option.dataset.value || ''));
     $('#new-search-group').addEventListener('click', () => startNewSearchGroup());
     $('#search-group-editor-form').addEventListener('submit', (event) => void saveSearchGroupEditor(event));
@@ -1516,6 +1565,7 @@
       $$('#dialogs input[type="checkbox"]').forEach((input) => { input.checked = state.selectedDialogs.has(String(input.value)); input.closest('.ef-wire')?.setAttribute('aria-current', String(input.checked)); });
       updateSyncButton();
     });
+    $('#refresh-reactions').addEventListener('click', () => void refreshReactions());
     $('#scan-button').addEventListener('click', () => void scanDialogs()); $('#sync-button').addEventListener('click', () => void startSync()); $('#incremental-sync-button').addEventListener('click', () => void startIncrementalSync()); $('#sync-queue').addEventListener('click', (event) => { const button = event.target.closest('[data-delete-sync-job]'); if (button) void deleteSyncTask(button.dataset.deleteSyncJob); });
     ['#indexed-channels', '#completed-channels'].forEach((selector) => { const target = $(selector); target.addEventListener('click', (event) => { const verify = event.target.closest('[data-verify-channel]'); if (verify) { void verifyChannel(verify.dataset.verifyChannel); return; } const button = event.target.closest('[data-delete-channel]'); if (button) void deleteChannel(button.dataset.deleteChannel); }); });
     bindSeg($('#sync-scope'), (index) => { $('#sync-all-history').checked = index === 1; $('#sync-limit').disabled = index === 1; });
@@ -1588,7 +1638,7 @@
     switchView(state.activeView);
     window.addEventListener('online', () => { handleOnlineState(true); void refreshStatus({ restore: true }); }); window.addEventListener('offline', () => handleOnlineState(false));
     document.addEventListener('visibilitychange', () => { if (state.sync.recovered && state.sync.jobId) { if (document.visibilityState === 'visible') void pollSync(); else scheduleSyncPoll(15000); } });
-    Promise.allSettled([syncRecovery, loadChannels(), loadSearchGroups(), loadTagDictionary(), refreshStatus({ restore: true }), loadTelegramSettings(), loadModelSettings(), loadAdFilters()]).then(() => {
+    Promise.allSettled([syncRecovery, loadChannels(), loadSearchGroups(), loadTagDictionary(), loadReactionKinds(), refreshStatus({ restore: true }), loadTelegramSettings(), loadModelSettings(), loadAdFilters()]).then(() => {
       void runSearch({ reset: true, modeOverride: 'full', explicit: false }); if (state.sync.jobId) void pollSync();
     });
   }

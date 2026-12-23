@@ -15,6 +15,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 
+from .ads import AD_RULES_VERSION, is_advertisement
 from .models import SearchIn, SyncJob
 
 
@@ -52,6 +53,15 @@ def extract_tags(text: str) -> list[str]:
     return list(dict.fromkeys(f"#{value.lower()}" for value in TAG_RE.findall(text or "")))
 
 
+def is_noise_tag(tag: str) -> bool:
+    """Numbering and random codes (``#01``, ``#000000-``, ``#_072q``) that describe nothing."""
+
+    name = tag.lstrip("#")
+    if not any(char.isalpha() for char in name):
+        return True
+    return name.startswith("_") and name.isascii() and any(char.isdigit() for char in name)
+
+
 def telegram_permalink(username: str | None, channel_id: int, message_id: int) -> str:
     if username:
         return f"https://t.me/{username}/{message_id}"
@@ -68,6 +78,28 @@ def _read_value(value: Any, *names: str, default: Any = None) -> Any:
         if hasattr(value, name):
             return getattr(value, name)
     return default
+
+
+def reaction_counts(value: Any) -> list[tuple[str, int]]:
+    """Flatten Telegram reactions (or stored pairs) to (emoji, count), most used first.
+
+    Channel-specific images have no emoji of their own and are counted as ``custom``.
+    """
+
+    results = value if isinstance(value, (list, tuple)) else _read_value(value, "results", default=None)
+    counts: dict[str, int] = {}
+    for item in results or []:
+        if isinstance(item, (list, tuple)):
+            emoji, count = item
+        else:
+            reaction = _read_value(item, "reaction")
+            count = _read_value(item, "count", default=0)
+            emoji = _read_value(reaction, "emoticon") or ("custom" if _read_value(reaction, "document_id") else "⭐")
+        # Telegram sends some emoji both with and without the presentation selector.
+        emoji = str(emoji).replace("\ufe0f", "")
+        if emoji and int(count or 0) > 0:
+            counts[emoji] = counts.get(emoji, 0) + int(count)
+    return sorted(counts.items(), key=lambda pair: (-pair[1], pair[0]))
 
 
 def _message_date(value: Any) -> str:
@@ -191,6 +223,23 @@ CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE ON messages BEGIN
   INSERT INTO message_search(rowid, text, tags)
   VALUES (new.id, new.text, new.tags);
 END;
+-- Side table: updating ``messages`` itself would re-index the full text of every row.
+CREATE TABLE IF NOT EXISTS message_ads (
+  message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE
+);
+-- One row per emoji, plus the total under an empty emoji.
+CREATE TABLE IF NOT EXISTS message_reactions (
+  message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+  emoji TEXT NOT NULL,
+  count INTEGER NOT NULL,
+  PRIMARY KEY(message_id, emoji)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS message_reactions_rank_idx
+  ON message_reactions(emoji, count DESC, message_id DESC);
+CREATE TABLE IF NOT EXISTS archive_meta (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS bookmarks (
   message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
   created_at TEXT NOT NULL
@@ -241,6 +290,19 @@ ALBUM_REPRESENTATIVE_SQL = (
     "(m.grouped_id IS NULL OR m.id=(SELECT COALESCE(MIN(CASE WHEN a.text<>'' THEN a.id END),MIN(a.id)) "
     "FROM messages a WHERE a.channel_id=m.channel_id AND a.grouped_id=m.grouped_id))"
 )
+# Telegram keeps the reactions of an album on its first item, which is often not the
+# item that represents the album in search results.
+ALBUM_HEAD_SQL = (
+    "CASE WHEN {0}.grouped_id IS NULL THEN {0}.id ELSE (SELECT a.id FROM messages a "
+    "WHERE a.channel_id={0}.channel_id AND a.grouped_id={0}.grouped_id ORDER BY +a.telegram_id LIMIT 1) END"
+)
+REACTED_MESSAGES_SQL = (
+    # CROSS JOIN pins the ranked reaction index as the outer loop.
+    f"FROM message_reactions r CROSS JOIN messages x ON x.id=r.message_id AND x.id={ALBUM_HEAD_SQL.format('x')} "
+    "CROSS JOIN messages m ON m.id=CASE WHEN x.grouped_id IS NULL THEN x.id ELSE "
+    "(SELECT COALESCE(MIN(CASE WHEN a.text<>'' THEN a.id END),MIN(a.id)) FROM messages a "
+    "WHERE a.channel_id=x.channel_id AND a.grouped_id=x.grouped_id) END"
+)
 # Repeated advertisements: only the newest copy per (channel, fingerprint) stays visible.
 # The correlated form lets ordered page queries stop early; the set form is cheaper for full counts.
 AD_LATEST_CORRELATED_SQL = (
@@ -251,7 +313,13 @@ AD_LATEST_CTE_SQL = (
     "WITH ad_latest AS (SELECT id FROM (SELECT id,ROW_NUMBER() OVER (PARTITION BY channel_id,ad_fingerprint "
     "ORDER BY sent_at DESC,id DESC) AS rn FROM messages WHERE ad_fingerprint<>'') WHERE rn=1) "
 )
+NOT_AN_AD_SQL = "m.id NOT IN (SELECT message_id FROM message_ads)"
 AD_LATEST_SET_SQL = "(m.ad_fingerprint='' OR m.id IN (SELECT id FROM ad_latest))"
+MESSAGE_COLUMNS_SQL = (
+    "SELECT m.*,c.title AS channel_title,c.username AS channel_username,c.kind AS channel_kind,"
+    "CASE WHEN b.message_id IS NULL THEN 0 ELSE 1 END AS bookmarked"
+)
+MESSAGE_JOINS_SQL = "JOIN channels c ON c.id=m.channel_id LEFT JOIN bookmarks b ON b.message_id=m.id"
 SEARCH_COUNT_CACHE_SIZE = 64
 # Upper bound of rows an ordered index walk may visit before a filtered sort is cheaper.
 ORDERED_SCAN_ROW_BUDGET = 40000
@@ -272,10 +340,10 @@ class Storage:
         self.config_path = self.root / "config.json"
         self._lock = threading.RLock()
         self._initialized = False
-        # Bumped after every committed write so cached search counts never go stale.
-        self._write_generation = 0
         self._count_cache: dict[tuple[Any, ...], tuple[int, int]] = {}
         self._match_cache: dict[tuple[Any, ...], str | None] = {}
+        self._has_ad_index = True
+        self._has_reactions = True
 
     def _connect(self) -> sqlite3.Connection:
         db = sqlite3.connect(self.db_path, timeout=10, check_same_thread=False)
@@ -320,16 +388,21 @@ class Storage:
                     fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
     @contextmanager
-    def transaction(self) -> Iterator[sqlite3.Connection]:
+    def transaction(self, *, changes_search: bool = True) -> Iterator[sqlite3.Connection]:
+        """One write transaction; pass ``changes_search=False`` if no search can match differently after it."""
+
         self.initialize()
         with self._lock:
             db = self._connect()
             try:
                 yield db
-                wrote = db.total_changes > 0
+                if changes_search and db.total_changes > 0:
+                    # Cached search counts are only valid for the content version they were computed from.
+                    db.execute(
+                        "INSERT INTO archive_meta(key,value) VALUES('content_version','1') "
+                        "ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+1"
+                    )
                 db.commit()
-                if wrote:
-                    self._write_generation += 1
             except Exception:
                 db.rollback()
                 raise
@@ -357,18 +430,15 @@ class Storage:
             finally:
                 db.close()
 
-    def _data_stamp(self) -> tuple[int, ...]:
-        """File stamps that also change when another process writes the archive."""
+    def _content_version(self, db: sqlite3.Connection) -> tuple[Any, ...]:
+        """Identify the searchable content in this snapshot, whichever process wrote it."""
 
-        stamp: list[int] = []
-        for path in (self.db_path, self.db_path.with_name(self.db_path.name + "-wal")):
-            try:
-                info = path.stat()
-            except OSError:
-                stamp.extend((0, 0))
-            else:
-                stamp.extend((info.st_mtime_ns, info.st_size))
-        return tuple(stamp)
+        if self._has_ad_index:
+            row = db.execute("SELECT value FROM archive_meta WHERE key='content_version'").fetchone()
+            return (row[0] if row else None,)
+        # Archives last written by an older version keep no counter; they are only opened read-only.
+        info = [path.stat() for path in (self.db_path, self.db_path.with_name(self.db_path.name + "-wal")) if path.exists()]
+        return tuple(value for item in info for value in (item.st_mtime_ns, item.st_size))
 
     @staticmethod
     def _enable_wal(db: sqlite3.Connection) -> None:
@@ -410,9 +480,7 @@ class Storage:
                     db.execute("DROP INDEX IF EXISTS ai_index_jobs_state_idx")
                     db.execute("DROP TABLE IF EXISTS ai_documents")
                     db.execute("DROP TABLE IF EXISTS ai_index_jobs")
-                    message_count = int(db.execute("SELECT COUNT(*) FROM messages").fetchone()[0])
-                    search_count = int(db.execute("SELECT COUNT(*) FROM message_search").fetchone()[0])
-                    if message_count != search_count:
+                    if not self._search_index_is_complete(db):
                         db.execute("INSERT INTO message_search(message_search) VALUES ('rebuild')")
                     has_tag_metadata = db.execute(
                         "SELECT 1 FROM tag_dictionary_meta WHERE id=1"
@@ -429,7 +497,7 @@ class Storage:
     def _has_current_schema(db: sqlite3.Connection) -> bool:
         required_tables = {
             "channels", "messages", "message_search", "bookmarks", "scanned_dialogs",
-            "local_tags", "tag_dictionary_meta", "sync_jobs",
+            "local_tags", "tag_dictionary_meta", "sync_jobs", "message_ads", "message_reactions", "archive_meta",
         }
         tables = {str(row[0]) for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         if not required_tables.issubset(tables) or any(name.startswith("ai_") for name in tables):
@@ -449,9 +517,19 @@ class Storage:
         metadata = db.execute("SELECT 1 FROM tag_dictionary_meta WHERE id=1").fetchone()
         if not metadata:
             return False
+        return Storage._search_index_is_complete(db)
+
+    @staticmethod
+    def _search_index_is_complete(db: sqlite3.Connection) -> bool:
+        """Compare archived messages with the rows the FTS index really holds.
+
+        ``message_search`` is an external-content table, so counting it reads every
+        message body and always equals ``messages``, even with nothing indexed.
+        """
+
         message_count = int(db.execute("SELECT COUNT(*) FROM messages").fetchone()[0])
-        search_count = int(db.execute("SELECT COUNT(*) FROM message_search").fetchone()[0])
-        return message_count == search_count
+        indexed_count = int(db.execute("SELECT COUNT(*) FROM message_search_docsize").fetchone()[0])
+        return message_count == indexed_count
 
     @staticmethod
     def _migrate_columns(db: sqlite3.Connection) -> None:
@@ -544,13 +622,16 @@ class Storage:
                     os.unlink(temp_name)
 
     def _tag_rows(self, db: sqlite3.Connection) -> list[tuple[str, int]]:
+        """Count dictionary tags. Noise tags stay on their messages and remain searchable."""
+
         counts: dict[str, int] = {}
         for row in db.execute("SELECT tags FROM messages WHERE tags <> ''"):
             for raw_tag in str(row[0]).split():
                 tag = normalize_tag(raw_tag)
                 if tag:
                     counts[tag] = counts.get(tag, 0) + 1
-        return sorted(counts.items(), key=lambda item: item[0].casefold())
+        kept = [item for item in counts.items() if not is_noise_tag(item[0])]
+        return sorted(kept, key=lambda item: item[0].casefold())
 
     def _dictionary_version(self, rows: list[tuple[str, int]]) -> str:
         encoded = json.dumps(rows, ensure_ascii=False, separators=(",", ":"))
@@ -561,29 +642,31 @@ class Storage:
         version = self._dictionary_version(rows)
         previous = db.execute("SELECT version FROM tag_dictionary_meta WHERE id=1").fetchone()
         if not previous or previous[0] != version:
-            db.execute("DELETE FROM local_tags")
-            db.executemany(
-                "INSERT INTO local_tags(tag,message_count,updated_at) VALUES(?,?,?)",
-                [(tag, count, utc_iso()) for tag, count in rows],
-            )
-            db.execute(
-                "INSERT INTO tag_dictionary_meta(id,version,updated_at) VALUES(1,?,?) "
-                "ON CONFLICT(id) DO UPDATE SET version=excluded.version,updated_at=excluded.updated_at",
-                (version, utc_iso()),
-            )
+            self._store_tags(db, rows, version)
         return version
 
+    @staticmethod
+    def _store_tags(db: sqlite3.Connection, rows: list[tuple[str, int]], version: str) -> None:
+        db.execute("DELETE FROM local_tags")
+        db.executemany(
+            "INSERT INTO local_tags(tag,message_count,updated_at) VALUES(?,?,?)",
+            [(tag, count, utc_iso()) for tag, count in rows],
+        )
+        db.execute(
+            "INSERT INTO tag_dictionary_meta(id,version,updated_at) VALUES(1,?,?) "
+            "ON CONFLICT(id) DO UPDATE SET version=excluded.version,updated_at=excluded.updated_at",
+            (version, utc_iso()),
+        )
+
     def tag_dictionary(self) -> dict[str, Any]:
-        with self.transaction() as db:
-            version = self._rebuild_tags(db)
-            rows = db.execute(
-                "SELECT tag,message_count FROM local_tags ORDER BY tag COLLATE NOCASE"
-            ).fetchall()
+        """Blocking scan of every tagged message; run it in a worker thread."""
+
+        rows, version = self.refresh_tag_dictionary()
         return {
             "dictionary_version": version,
-            "tags": [row[0] for row in rows],
-            "items": [row[0] for row in rows],
-            "counts": {row[0]: row[1] for row in rows},
+            "tags": [tag for tag, _ in rows],
+            "items": [tag for tag, _ in rows],
+            "counts": dict(rows),
         }
 
     def save_scanned_dialogs(self, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -754,7 +837,17 @@ class Storage:
         row = db.execute(
             "SELECT id FROM messages WHERE channel_id=? AND telegram_id=?", (int(dialog["id"]), telegram_id)
         ).fetchone()
-        return int(row[0]) if row else None
+        if row is None:
+            return None
+        message_id = int(row[0])
+        if is_advertisement(text):
+            db.execute("INSERT OR IGNORE INTO message_ads(message_id) VALUES(?)", (message_id,))
+        elif text:
+            db.execute("DELETE FROM message_ads WHERE message_id=?", (message_id,))
+        reactions = _read_value(message, "reactions", default=None)
+        if reactions is not None:
+            self._store_reactions(db, message_id, reaction_counts(reactions))
+        return message_id
 
     def upsert_messages(self, dialog: dict[str, Any], messages: Iterable[Any], *, refresh_tags: bool = True) -> dict[str, int]:
         observed = 0
@@ -783,11 +876,85 @@ class Storage:
                 self._rebuild_tags(db)
         return {"observed": observed, "stored_total": int(stored_total)}
 
-    def refresh_tag_dictionary(self) -> None:
-        """Rebuild tag counts once after a batched import, not for every message."""
+    def refresh_ad_index(self) -> int | None:
+        """Re-check the whole archive once whenever the recognition rules change.
 
+        Blocking for several seconds on a large archive, so run it in a worker
+        thread. Returns the number of recognized ads, or None when up to date.
+        """
+
+        version = str(AD_RULES_VERSION)
+        with self.read_transaction() as db:
+            current = db.execute("SELECT value FROM archive_meta WHERE key='ad_rules_version'").fetchone()
+            if current and current[0] == version:
+                return None
+            known = {int(row[0]) for row in db.execute("SELECT message_id FROM message_ads")}
+            found = {
+                int(row[0]) for row in db.execute("SELECT id,text FROM messages WHERE text<>''")
+                if is_advertisement(row[1])
+            }
         with self.transaction() as db:
-            self._rebuild_tags(db)
+            # Rows written since that snapshot were checked on arrival; leave them alone.
+            db.executemany("DELETE FROM message_ads WHERE message_id=?", [(item,) for item in known - found])
+            db.executemany(
+                "INSERT OR IGNORE INTO message_ads(message_id) SELECT id FROM messages WHERE id=?",
+                [(item,) for item in found - known],
+            )
+            db.execute(
+                "INSERT INTO archive_meta(key,value) VALUES('ad_rules_version',?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (version,),
+            )
+        return len(found)
+
+    def refresh_tag_dictionary(self) -> tuple[list[tuple[str, int]], str]:
+        """Rebuild tag counts once after a batched import, not for every message.
+
+        The scan takes seconds on a large archive, so it reads a snapshot and only
+        takes the write lock when the dictionary really changed.
+        """
+
+        with self.read_transaction() as db:
+            rows = self._tag_rows(db)
+            stored = db.execute("SELECT version FROM tag_dictionary_meta WHERE id=1").fetchone()
+        version = self._dictionary_version(rows)
+        if not stored or stored[0] != version:
+            with self.transaction() as db:
+                self._store_tags(db, rows, version)
+        return rows, version
+
+    def save_reactions(self, channel_id: int, reactions: dict[int, Any]) -> int:
+        """Replace the reactions of the given Telegram messages; returns how many have any."""
+
+        reacted = 0
+        with self.transaction(changes_search=False) as db:
+            for telegram_id, value in reactions.items():
+                row = db.execute(
+                    "SELECT id FROM messages WHERE channel_id=? AND telegram_id=?", (channel_id, telegram_id)
+                ).fetchone()
+                if row:
+                    counts = reaction_counts(value)
+                    self._store_reactions(db, int(row[0]), counts)
+                    reacted += bool(counts)
+        return reacted
+
+    @staticmethod
+    def _store_reactions(db: sqlite3.Connection, message_id: int, counts: list[tuple[str, int]]) -> None:
+        db.execute("DELETE FROM message_reactions WHERE message_id=?", (message_id,))
+        if counts:
+            db.executemany(
+                "INSERT INTO message_reactions(message_id,emoji,count) VALUES(?,?,?)",
+                [(message_id, "", sum(count for _, count in counts)), *((message_id, emoji, count) for emoji, count in counts)],
+            )
+
+    def reaction_kinds(self) -> dict[str, Any]:
+        """Every emoji seen in the archive, most used first."""
+
+        with self.read_transaction() as db:
+            rows = db.execute(
+                "SELECT emoji,COUNT(*),SUM(count) FROM message_reactions WHERE emoji<>'' GROUP BY emoji ORDER BY 3 DESC,1"
+            ).fetchall() if self._has_reactions else []
+        return {"items": [{"emoji": row[0], "messages": int(row[1]), "total": int(row[2])} for row in rows]}
 
     @staticmethod
     def _fts_expression(text: str) -> str:
@@ -992,6 +1159,8 @@ class Storage:
         ad_params: list[Any] = []
         if not payload.include_hidden_ads:
             ad_where.append(AD_LATEST_SET_SQL if ad_set_form else AD_LATEST_CORRELATED_SQL)
+            if self._has_ad_index:
+                ad_where.append(NOT_AN_AD_SQL)
             for keyword in ad_keywords or []:
                 ad_where.append("instr(lower(m.text), lower(?))=0")
                 ad_params.append(keyword)
@@ -1088,7 +1257,7 @@ class Storage:
         needs_fallback = bool(self._fts_expression(text_query)) and not CJK_RE.search(text_query)
         order = "ASC" if payload.sort_order == "asc" else "DESC"
         with self.read_transaction() as db:
-            generation = (self._write_generation, *self._data_stamp())
+            generation = self._content_version(db)
             where, params, total, baseline = self._resolve_search(
                 db, payload, ad_keywords=ad_keywords, literal_text_fallback=False, generation=generation
             )
@@ -1104,17 +1273,25 @@ class Storage:
                 message_count = int(db.execute("SELECT COUNT(*) FROM messages").fetchone()[0])
                 expected_scan = (payload.offset + payload.limit) * message_count / max(total, 1)
                 index_hint = " INDEXED BY messages_sent_order_idx" if expected_scan <= ORDERED_SCAN_ROW_BUDGET else ""
-                rows = db.execute(
-                    "SELECT m.*,c.title AS channel_title,c.username AS channel_username,c.kind AS channel_kind,"
-                    "CASE WHEN b.message_id IS NULL THEN 0 ELSE 1 END AS bookmarked "
-                    f"FROM messages m{index_hint} JOIN channels c ON c.id=m.channel_id LEFT JOIN bookmarks b ON b.message_id=m.id "
-                    f"WHERE {where} AND {ALBUM_REPRESENTATIVE_SQL} "
-                    f"ORDER BY m.sent_at {order},m.id {order} LIMIT ? OFFSET ?",
-                    [*params, payload.limit, payload.offset],
-                ).fetchall()
+                condition = f"{where} AND {ALBUM_REPRESENTATIVE_SQL}"
+                limit, offset = payload.limit, payload.offset
+                if payload.sort_order == "reactions" and self._has_reactions:
+                    emoji = payload.reaction.replace("\ufe0f", "")
+                    rows, offset = self._reaction_rows(db, emoji, condition, params, limit, offset)
+                    limit -= len(rows)
+                    condition += f" AND NOT EXISTS (SELECT 1 FROM message_reactions r WHERE r.message_id={ALBUM_HEAD_SQL.format('m')} AND r.emoji=?)"
+                    params = [*params, emoji]
+                if limit:
+                    rows += db.execute(
+                        f"{MESSAGE_COLUMNS_SQL} FROM messages m{index_hint} {MESSAGE_JOINS_SQL} "
+                        f"WHERE {condition} ORDER BY m.sent_at {order},m.id {order} LIMIT ? OFFSET ?",
+                        [*params, limit, offset],
+                    ).fetchall()
+            reactions = self._reactions_of(db, [int(row["id"]) for row in rows])
         items: list[dict[str, Any]] = []
         for row in rows:
             item = dict(row)
+            item["reactions"] = reactions.get(int(row["id"]), [])
             item["bookmarked"] = bool(item.get("bookmarked"))
             item["has_link"] = bool(item.get("has_link"))
             item["has_tag"] = bool(item.get("has_tag"))
@@ -1128,6 +1305,39 @@ class Storage:
             items.append(item)
         hidden_total = 0 if payload.include_hidden_ads else max(0, baseline - total)
         return {"items": items, "total": total, "hidden_ad_count": hidden_total}
+
+    @staticmethod
+    def _reaction_rows(
+        db: sqlite3.Connection, emoji: str, condition: str, params: list[Any], limit: int, offset: int
+    ) -> tuple[list[sqlite3.Row], int]:
+        """Page through reacted matches, most reacted first.
+
+        Returns the rows and the offset left over for the matches without that
+        reaction, which follow in date order.
+        """
+
+        rows = db.execute(
+            f"{MESSAGE_COLUMNS_SQL} {REACTED_MESSAGES_SQL} {MESSAGE_JOINS_SQL} WHERE r.emoji=? AND {condition} "
+            "ORDER BY r.count DESC,m.sent_at DESC,m.id DESC LIMIT ? OFFSET ?",
+            [emoji, *params, limit, offset],
+        ).fetchall()
+        if len(rows) == limit:
+            return rows, 0
+        reacted = offset + len(rows) if rows or not offset else int(
+            db.execute(f"SELECT COUNT(*) {REACTED_MESSAGES_SQL} WHERE r.emoji=? AND {condition}", [emoji, *params]).fetchone()[0]
+        )
+        return rows, max(0, offset - reacted)
+
+    def _reactions_of(self, db: sqlite3.Connection, message_ids: list[int]) -> dict[int, list[list[Any]]]:
+        found: dict[int, list[list[Any]]] = {}
+        if message_ids and self._has_reactions:
+            for message_id, emoji, count in db.execute(
+                f"SELECT m.id,r.emoji,r.count FROM messages m CROSS JOIN message_reactions r ON r.message_id={ALBUM_HEAD_SQL.format('m')} "
+                "WHERE m.id IN (SELECT value FROM json_each(?)) AND r.emoji<>'' ORDER BY r.count DESC,r.emoji",
+                (json.dumps(message_ids),),
+            ):
+                found.setdefault(int(message_id), []).append([emoji, int(count)])
+        return found
 
     def message_media(self, message_id: int) -> dict[str, Any]:
         """Return only the remote locator needed for one transient preview."""
@@ -1261,7 +1471,7 @@ class Storage:
 
         return SyncJob(
             job_id=row["job_id"], channel_ids=[int(value) for value in decoded("channel_ids", [])],
-            limit_per_channel=row["limit_per_channel"], mode=row["sync_mode"] if row["sync_mode"] in {"full", "incremental", "verify"} else "full", state=row["state"], channels_total=row["channels_total"],
+            limit_per_channel=row["limit_per_channel"], mode=row["sync_mode"] if row["sync_mode"] in {"full", "incremental", "verify", "reactions"} else "full", state=row["state"], channels_total=row["channels_total"],
             channels_completed=row["channels_completed"], messages_processed=row["messages_processed"],
             current=decoded("current", None), results=decoded("results", []), error=row["error"],
             fingerprint=row["fingerprint"], created_at=row["created_at"], updated_at=row["updated_at"],
@@ -1269,7 +1479,7 @@ class Storage:
 
     def save_sync_job(self, job: SyncJob) -> None:
         now = utc_iso()
-        with self.transaction() as db:
+        with self.transaction(changes_search=False) as db:
             db.execute(
                 "INSERT INTO sync_jobs(job_id,fingerprint,channel_ids,limit_per_channel,sync_mode,state,channels_total,channels_completed,"
                 "messages_processed,current,results,error,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
@@ -1310,11 +1520,14 @@ class Storage:
             return [self._job_from_row(row) for row in rows]
 
     def next_queued_sync_job(self) -> SyncJob | None:
-        """Return the oldest durable job waiting for the single sync worker."""
+        """Return the oldest durable job waiting for the single sync worker.
+
+        Reaction refreshes can run for a long time, so message syncs go first.
+        """
 
         with self.transaction() as db:
             row = db.execute(
-                "SELECT * FROM sync_jobs WHERE state='queued' ORDER BY created_at ASC, rowid ASC LIMIT 1"
+                "SELECT * FROM sync_jobs WHERE state='queued' ORDER BY sync_mode='reactions', created_at ASC, rowid ASC LIMIT 1"
             ).fetchone()
             return self._job_from_row(row) if row else None
 
@@ -1346,6 +1559,15 @@ class ReadOnlyStorage(Storage):
     def initialize(self) -> None:
         if not self.db_path.is_file():
             raise FileNotFoundError(f"No TeleScope archive at {self.db_path}")
+        if not self._initialized:
+            db = self._connect()
+            try:
+                # Archives last opened by an older service do not have these tables yet.
+                tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                self._has_ad_index = "message_ads" in tables
+                self._has_reactions = "message_reactions" in tables
+            finally:
+                db.close()
         self._initialized = True
 
     def save_config(self, value: dict[str, Any]) -> None:  # pragma: no cover - guard

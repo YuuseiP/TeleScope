@@ -4,6 +4,7 @@ import asyncio
 import inspect
 import json
 import re
+import socket
 import sqlite3
 import subprocess
 import threading
@@ -13,7 +14,7 @@ from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import httpx
 
@@ -1776,6 +1777,26 @@ class LauncherContractTests(unittest.TestCase):
         self.assertEqual(request.call_count, 2)
         self.assertEqual(request.call_args.args[0], "http://127.0.0.1:18080/api/status")
 
+    def test_launcher_only_asks_ports_that_are_in_use(self) -> None:
+        response = MagicMock()
+        response.__enter__.return_value.status = 200
+        with patch.object(entry.urllib.request, "urlopen", return_value=response) as request:
+            with patch.object(entry, "port_in_use", return_value=False):
+                self.assertIsNone(entry.running_telescope_port())
+            request.assert_not_called()
+            with patch.object(entry, "port_in_use", side_effect=lambda port: port == 8003):
+                self.assertEqual(entry.running_telescope_port(), 8003)
+        request.assert_called_once()
+        self.assertEqual(request.call_args.args[0], "http://127.0.0.1:8003/api/status")
+
+    def test_port_in_use_sees_a_local_listener_and_its_release(self) -> None:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            port = listener.getsockname()[1]
+            self.assertTrue(entry.port_in_use(port))
+        self.assertFalse(entry.port_in_use(port))
+
     def test_failed_readiness_stops_the_started_server(self) -> None:
         process = subprocess.Popen([entry.sys.executable, "-c", "import time; time.sleep(60)"])
         try:
@@ -1962,7 +1983,7 @@ const context = {
 };
 const instrumented = source.replace(
   marker,
-  "  globalThis.__teleScopeExports = { boot, request, normalizeDictionary, renderMessageText, updateTagAnalysis, scheduleSyncPoll, clearSyncTimer, runSearch, renderSyncQueue, deleteSyncTask, state };" + newline + "})();",
+  "  globalThis.__teleScopeExports = { boot, request, normalizeDictionary, renderMessageText, updateTagAnalysis, scheduleSyncPoll, clearSyncTimer, runSearch, renderSyncQueue, deleteSyncTask, pickChannels, isChannelSelected, updateChannelSelection, searchPayload, state };" + newline + "})();",
 );
 vm.runInNewContext(instrumented, context, { filename: "static/app.js" });
 const app = context.__teleScopeExports;
@@ -1993,6 +2014,23 @@ async function runCase(name) {
     const value = app.renderMessageText("**** ****#道具**** [查看详情](https://fixture.invalid/item)\n\n\n`补充` ~~已失效~~");
     assert(value === '<strong>#道具</strong> <a class="message-inline-link" href="https://fixture.invalid/item" target="_blank" rel="noopener noreferrer">查看详情</a><br><br><code>补充</code> <s>已失效</s>', "message markdown was not rendered safely");
     return value;
+  }
+
+  if (name === "channel-picks") {
+    app.state.channels = [{ id: 1 }, { id: 2 }, { id: 3 }];
+    const picked = () => app.state.channels.map((channel) => channel.id).filter(app.isChannelSelected);
+    const invert = () => app.pickChannels(app.state.channels.map((channel) => channel.id).filter((id) => !app.isChannelSelected(id)));
+    const seen = [picked()];
+    invert(); seen.push(picked());
+    const count = node("channel-count").textContent;
+    const sequence = app.state.searchSequence;
+    await app.runSearch({ explicit: true });
+    assert(app.state.searchSequence === sequence, "searching without any channel must not fall back to every channel");
+    app.updateChannelSelection("2", true); seen.push(picked());
+    const payload = app.searchPayload().channel_ids;
+    invert(); seen.push(picked());
+    app.updateChannelSelection("2", true); seen.push(picked());
+    return { seen, count, payload, everything: app.searchPayload().channel_ids, hint: node("search-state").textContent };
   }
 
   if (name === "nested-relaxation") {
@@ -2230,6 +2268,18 @@ class FrontendContractTests(unittest.TestCase):
         )
         counts = self._run_frontend_case("counts-map")
         self.assertEqual(counts, [{"tag": "#alpha", "count": 7}, {"tag": "#beta", "count": 2}])
+
+    def test_frontend_channel_picker_selects_all_inverts_and_can_be_empty(self) -> None:
+        result = self._run_frontend_case("channel-picks")
+        self.assertEqual(result["seen"], [[1, 2, 3], [], [2], [1, 3], [1, 2, 3]])
+        self.assertEqual(result["count"], "0")
+        self.assertEqual((result["payload"], result["everything"]), ([2], []))
+        self.assertIn('data-pick-channels="all">全选</button>', self.source)
+        self.assertIn('data-pick-channels="invert">反选</button>', self.source)
+
+    def test_search_box_icon_submits_the_search_form(self) -> None:
+        page = (ROOT / "static" / "index.html").read_text(encoding="utf-8")
+        self.assertRegex(page, r'<button class="query-go" id="query-go" type="submit"[^>]*><i data-ef-icon="search"></i></button>')
 
     def test_frontend_trace_empty_state_spans_the_full_trace_grid(self) -> None:
         css = (ROOT / "static" / "style.css").read_text(encoding="utf-8")
