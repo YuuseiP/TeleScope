@@ -1754,6 +1754,7 @@ class LauncherContractTests(unittest.TestCase):
         self.assertIn('set "CONDA_ACTIVATE=%TELESCOPE_CONDA_ROOT%\\condabin\\conda.bat"', batch_launcher)
         self.assertIn('call "%CONDA_ACTIVATE%" activate "%TELESCOPE_CONDA_ENV%"', batch_launcher)
         self.assertIn('set "TELESCOPE_CONDA_ENV=tg-history-search"', batch_launcher)
+        self.assertIn('if exist "%~dp0.venv\\Scripts\\python.exe"', batch_launcher)
         self.assertIn("python entry.py", batch_launcher)
         self.assertNotIn("py entry.py", batch_launcher)
 

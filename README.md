@@ -29,7 +29,7 @@ python -m venv .venv
 
 ## 使用流程
 
-1. 按上面的虚拟环境命令启动；或在 Windows 上双击 `启动TeleScope.bat`，它会激活 `tg-history-search` Conda 环境后启动应用。使用批处理前需先创建含 `requirements.txt` 依赖的 Conda 环境；可通过 `TELESCOPE_CONDA_ROOT` 与 `TELESCOPE_CONDA_ENV` 覆盖默认路径和环境名。
+1. 按上面的虚拟环境命令启动；或在 Windows 上双击 `启动TeleScope.bat`，它优先用项目里的 `.venv`，没有时激活 `tg-history-search` Conda 环境，再启动应用。使用批处理前需先建好其中一种环境并装上 `requirements.txt` 里的依赖；Conda 可通过 `TELESCOPE_CONDA_ROOT` 与 `TELESCOPE_CONDA_ENV` 覆盖默认路径和环境名。
 2. 在连接设置中填写 Telegram API ID、API Hash、手机号以及 Clash 的 SOCKS5 或 HTTP CONNECT 地址。
 3. 完成验证码登录。会话保存在本机，正常重启会复用已保存的登录状态。
 4. 扫描当前账号可访问的频道和群组，使用频道/群组分类按需勾选来源后开始同步。
@@ -89,7 +89,7 @@ AI 设置保留 `local`、`cloud` 和 `hybrid` 模式。模型列表需要用户
 
 ## 命令行（CLI）
 
-`ts.cmd`（Windows，默认用 `D:\Soft\miniconda3\envs\tg-history-search\python.exe`，可用环境变量 `TELESCOPE_PYTHON` 覆盖）或 `python cli.py` 提供一套给脚本和 agent 用的命令行。默认在 stdout 输出 UTF-8 JSON，`--format jsonl|table|tsv` 改为逐行输出；进度和错误只写 stderr。退出码：`0` 成功，`1` 失败，`2` 参数错误，`3` 服务问题（没在运行、需要重启、或服务占用 Telegram 会话），`4` 找不到频道或任务。
+`ts.cmd`（Windows，优先用项目里的 `.venv`，没有时用 `D:\Soft\miniconda3\envs\tg-history-search\python.exe`，可用环境变量 `TELESCOPE_PYTHON` 覆盖）或 `python cli.py` 提供一套给脚本和 agent 用的命令行。默认在 stdout 输出 UTF-8 JSON，`--format jsonl|table|tsv` 改为逐行输出；进度和错误只写 stderr。退出码：`0` 成功，`1` 失败，`2` 参数错误，`3` 服务问题（没在运行、需要重启、或服务占用 Telegram 会话），`4` 找不到频道或任务。
 
 后端自动选择（`--backend auto`）：`127.0.0.1:8000`—`8010` 上有 TeleScope 响应 `/api/status` 时走 HTTP API；没有时只读命令直接以 `mode=ro` 打开 `data/telescope.db`，`sync`、`download`、`dialogs --scan` 才用已保存的会话和 config 里的代理连接 Telegram。服务在运行时 CLI 绝不自己打开 `telegram.session`。`--url`、`--data-dir`、`--backend api|local` 可显式指定；`--data-dir` 指向另一个档案目录时直接用本地后端。
 

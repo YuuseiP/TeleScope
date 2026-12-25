@@ -509,7 +509,8 @@
       + '<div class="ef-msg__body">'
       + '<header class="result-meta"><b>' + escapeHtml(channel) + '</b><span class="ef-tag">' + escapeHtml(media) + '</span><time class="ef-num">' + formatStamp(item.sent_at) + '</time></header>'
       + preview + videoPreview
-      + '<p class="ef-bubble result-text">' + text + '</p>'
+      + '<div class="ef-bubble result-text"><p class="result-copy">' + text + '</p>'
+      + '<button class="text-more" type="button" data-action="expand" aria-expanded="false" hidden></button></div>'
       + '<footer class="result-foot"><div class="result-tags">' + reactionMarkup(item) + (tags || '<span class="muted-text">无本地标签</span>') + reasons + '</div>'
       + '<div class="result-actions">'
       + (link ? '<a class="ef-bare" href="' + escapeAttr(link) + '" target="_blank" rel="noopener noreferrer" title="在 Telegram 中打开" aria-label="在 Telegram 中打开">' + iconMarkup('external') + '</a>' : '')
@@ -537,6 +538,29 @@
       + '<button class="ef-btn ef-in" type="button" data-action="open-link"' + (link ? ' data-href="' + escapeAttr(link) + '"' : ' disabled') + '><i class="ef-btn__lead"></i><span class="ef-btn__label">打开原消息</span>'
       + '<span class="ef-btn__disc">' + iconMarkup('external') + '</span></button>';
   }
+  // Very long texts are folded by CSS; the button under them says how many lines are left.
+  function measureCopy(copy) {
+    if (!copy.clientHeight || copy.classList.contains('is-open')) return;
+    const button = copy.nextElementSibling;
+    const left = Math.round((copy.scrollHeight - copy.clientHeight) / parseFloat(getComputedStyle(copy).lineHeight));
+    button.hidden = left < 1;
+    button.textContent = '展开全文（还有 ' + left + ' 行）';
+  }
+  let copyObserver = null;
+  function watchCopies(target) {
+    if (!('ResizeObserver' in window)) { $$('.result-copy', target).forEach(measureCopy); return; }
+    // Also fires when a hidden view is shown and when the theme or the fonts change the wrapping.
+    copyObserver ||= new ResizeObserver((entries) => entries.forEach((entry) => measureCopy(entry.target)));
+    $$('.result-copy', target).forEach((copy) => copyObserver.observe(copy));
+  }
+  function toggleCopy(button, card) {
+    const copy = button.previousElementSibling;
+    const open = copy.classList.toggle('is-open');
+    button.setAttribute('aria-expanded', String(open));
+    if (open) { button.textContent = '收起'; return; }
+    measureCopy(copy);
+    card.scrollIntoView({ block: 'nearest' });
+  }
   function renderMessages(target, items, append = false) {
     const list = Array.isArray(items) ? items : [];
     list.forEach((item) => state.itemsById.set(String(item.id), item));
@@ -550,12 +574,13 @@
       marker.insertAdjacentHTML('beforebegin', content);
       const inserted = [...target.children].slice(firstNewIndex, -1);
       marker.remove();
-      inserted.forEach((element) => { ef('icons', element); prepareDeferredMedia(element); });
+      inserted.forEach((element) => { ef('icons', element); prepareDeferredMedia(element); watchCopies(element); });
     } else {
       releaseDeferredMedia(target);
       target.innerHTML = content;
       ef('icons', target);
       prepareDeferredMedia(target);
+      watchCopies(target);
       ef('cascade', target);
     }
   }
@@ -591,6 +616,7 @@
       if (!action || !card || !target.contains(action)) return;
       if (action.dataset.action === 'bookmark') void toggleBookmark(card.dataset.messageId);
       if (action.dataset.action === 'detail') openDetail(card.dataset.messageId);
+      if (action.dataset.action === 'expand') toggleCopy(action, card);
     });
   }
   const detailIsOpen = () => $('#message-dialog')?.dataset.state === 'open';

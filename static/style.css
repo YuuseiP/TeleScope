@@ -158,8 +158,11 @@ html, body { margin: 0; height: 100%; background: #0c0c0c; overflow: hidden; }
 /* 收藏键：没收藏是空心星，收藏了是实心星（裸图标键不点亮，靠形状分，推的） */
 .bookmark-button .on, .bookmark-button[aria-pressed="true"] .off { display: none; }
 .bookmark-button[aria-pressed="true"] .on { display: inline-block; }
-/* 结果里的气泡太长时收成十行，全文在详情里看 */
-.result .ef-bubble.result-text { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 10; overflow: hidden; }
+/* 正文直接看全；超过四十行的才收起来，下面给一个展开键。收在里层，免得多出来的半行从气泡的内边距里露出来 */
+.result-copy { margin: 0; }
+.result-copy:not(.is-open) { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 40; overflow: hidden; }
+.text-more { display: block; margin: 10px 0 2px; padding: 0; border: 0; background: none; color: #FFE94A; font: inherit; text-decoration: underline; text-underline-offset: 3px; text-decoration-thickness: 1px; cursor: pointer; }
+.text-more:hover { color: #FFF6A8; }
 
 /* 空 / 读取中 / 出错 */
 .empty-state { display: grid; gap: 8px; padding: 54px 0 40px; text-align: center; color: #BDBDBD; opacity: var(--ef-a, 1); }
